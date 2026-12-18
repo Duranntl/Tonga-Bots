@@ -20,29 +20,29 @@ local PROBE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontChe
 local REFRESH = 1.0
 local SCAN_EVERY = 15.0       -- the walk over every fortification of the level (hundreds)
 local STATION_RANGE = 60.0    -- a station belongs to the nearest non-HQ flag within this
-local TEAM_JOBS = 4           -- stations built at once per team
--- Other fortifications (foxholes, bridges, gun nests, perimeter sandbags ...) within FORT_RANGE of a held flag.
--- Keep tank blockers, wire, windows, and ladders skipped so navmesh paths never get sealed off.
-local FORT_RANGE = 34.0
-local TEAM_FORT_JOBS = 7
-local FLAG_FORT_JOBS = 2
-local FORT_MAX_HEALTH = 350.0
+local TEAM_JOBS = 3           -- stations built at once per team
+-- Other fortifications (foxholes, bridges, gun nests ...) within FORT_RANGE of a held flag. Not window boards or ladders
+-- (up a wall, out of the tool's reach), nor tower-sized pieces, nor walls: the navmesh doesn't know a built sandbag wall
+-- or tank blocker, and bots walled their own flags in (Rotterdam A and E, issue #32).
+local FORT_RANGE = 30.0
+local TEAM_FORT_JOBS = 4
+local FLAG_FORT_JOBS = 1
+local FORT_MAX_HEALTH = 300.0
 -- Support-built specialized stationary emplacements (Bofors / Flak / 6-Pounder / MG nests, ReconstructionType 1).
-local EMPLACEMENT_RANGE = 65.0
+local EMPLACEMENT_RANGE = 60.0
 local EMPLACEMENT_CATEGORIES = { StatsUnlockLargeStationary = true, StatsUnlockSmallStationary = true }
 local EMPLACEMENT_PRIORITY = 10
-local TEAM_EMPLACEMENT_JOBS = 3
+local TEAM_EMPLACEMENT_JOBS = 2
 local FLAG_EMPLACEMENT_JOBS = 1
 local FORT_SKIP = { StatsUnlockWindow = true, StatsUnlockLadder = true, StatsUnlockBarbedWire = true, StatsUnlockWire = true,
-    StatsUnlockTankblocker = true }
-local PERIMETER_BARRICADES = { StatsUnlockSmallBarricade = true, StatsUnlockLargeBarricade = true }
-local SUPPORT_BONUS = 35.0    -- metres a support counts nearer when builders are picked (BFV's builder class)
-local ASSIGN_RANGE = 165.0    -- a builder comes from no further than this
+    StatsUnlockSmallBarricade = true, StatsUnlockLargeBarricade = true, StatsUnlockTankblocker = true }
+local SUPPORT_BONUS = 30.0    -- metres a support counts nearer when builders are picked (BFV's builder class)
+local ASSIGN_RANGE = 150.0    -- a builder comes from no further than this
 local STAND_DISTANCE = 1.4    -- from the station's base (the build tool reaches 3 m)
 local STAND_RETRY = 8.0       -- no gain from one side this long: the next side
 local STALL_TIME = 20.0       -- a station a builder is on that gains nothing this long is skipped
 local SKIP_TIME = 60.0
-local BUILD_IGNORE_RANGE = 22.0 -- an enemy in view nearer than this: the builder stops to fight (teammates cover longer ranges)
+local BUILD_IGNORE_RANGE = 40.0 -- an enemy in view nearer than this: the builder stops to fight
 local GLANCE_EVERY = 6.0
 local GLANCE_TIME = 1.0
 local JOB_TIMEOUT = 45.0      -- a builder not building at its station this long after the job: released
@@ -164,8 +164,9 @@ local function scan()
                 and (piece.maxHealth or 0) < FORT_MAX_HEALTH
             -- Config.BotBuilds "limited": supply / repair stations, bridges and gun emplacements only (machine guns,
             -- anti-aircraft, anti-tank).
-            local isBridge = not isStation and not isWire and not isEmplacement and Build.IsBridge(category, d)
+            local isBridge = false
             if Config.BotBuilds ~= "all" then
+                isBridge = not isStation and not isWire and not isEmplacement and Build.IsBridge(category, d)
                 local kind = isStation and "station" or isEmplacement and "emplacement" or isBridge and "bridge" or isFort and "skipped" or nil
                 if kind then
                     buildKinds[kind .. " " .. (category ~= "" and category or "?")] = (buildKinds[kind .. " " .. (category ~= "" and category or "?")] or 0) + 1
@@ -180,7 +181,7 @@ local function scan()
                         nearest, nearestDistance = p, distance
                     end
                 end
-                if nearest and (not PERIMETER_BARRICADES[category] or nearestDistance >= 5.0) then
+                if nearest then
                     table.insert(list, { entity = piece, key = nearest.key, category = category ~= "" and category or "fortification",
                         restriction = d.TeamRestriction or 0, distance = nearestDistance, fort = isFort, emplacement = isEmplacement })
                 elseif isEmplacement and not surveyed then

@@ -292,14 +292,12 @@ local FEMALE_TOKENS = {
 
 local MALE_WEIGHT = 18 -- ~95% standard male soldiers, ~5% female soldiers
 
+-- An asset's name in lower case ("" for anything that isn't an asset).
 local function assetText(obj)
-    if not obj then
+    if not obj or not obj:Is("Asset") then
         return ""
     end
-    local ok, name = pcall(function()
-        return obj.Name
-    end)
-    return ok and name and string.lower(tostring(name)) or ""
+    return string.lower(tostring(obj.Name or ""))
 end
 
 local function matchesAnyToken(text, tokens)
@@ -338,7 +336,7 @@ local function randomLook(kit, seed)
         local ch = item.Character
         if ch then
             table.insert(fallbackPool, ch)
-            local text = assetText(item) .. " " .. assetText(ch) .. " " .. assetText(ch.UnlockData)
+            local text = assetText(ch) .. " " .. assetText(ch.UnlockData)
             if not matchesAnyToken(text, ELITE_TOKENS) then
                 local weight = isFemaleText(text) and 1 or MALE_WEIGHT
                 for _ = 1, weight do

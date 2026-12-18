@@ -42,7 +42,7 @@ local Config = {
     GiveUpSeconds = 15.0,
 
     -- Chance a bot spawns next to a squadmate instead of at a flag.
-    SquadSpawnChance = 0.70,
+    SquadSpawnChance = 0.5,
 
     -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
     LoadoutSlots = { 0, 1, 2, 5, 6 },
