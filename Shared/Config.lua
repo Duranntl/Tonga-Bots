@@ -42,7 +42,7 @@ local Config = {
     GiveUpSeconds = 15.0,
 
     -- Chance a bot spawns next to a squadmate instead of at a flag.
-    SquadSpawnChance = 0.5,
+    SquadSpawnChance = 0.70,
 
     -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
     LoadoutSlots = { 0, 1, 2, 5, 6 },
@@ -92,6 +92,10 @@ local Config = {
 
     -- Have a bot build a fortification every 30 s and log the result.
     BuildTest = false,
+
+    -- What bots build: "limited" (only supply / repair stations, bridges and gun emplacements: machine-gun nests,
+    -- anti-aircraft and anti-tank guns) or "all" (also sandbags, foxholes and the other fortifications).
+    BotBuilds = "all",
 
     -- Have an enemy bot fire at a supply / repair station every 60 s and log the result.
     StationRaidTest = false,
