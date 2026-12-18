@@ -20,7 +20,7 @@ local STUCK_PERIOD = 2.0
 local STUCK_DISTANCE = 1.0
 local TRAIL_BACKTRACK_TIME = 2.2 -- s after two stalled checks
 local LONG_BACKTRACK_TIME = 5.0 -- s after a long stall
-local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
+local TURN_RATE = 9.0 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
 local STAIR_FLOOR_DY = 1.05 -- stair elevation mismatch threshold matching LocalNav.AdvanceFloorLockedCursor (m)
@@ -892,7 +892,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     -- While climbing stairs on a trusted NavMesh path, follow the stair spine directly so horizontal chest rays
     -- meeting rising steps or U-turn walls don't shove the bot sideways into the banister.
     local climbingStairs = onStairs and trustPath and state.steerGoalY ~= nil and state.steerGoalY > feet.y + 0.30
-    local probeLength = trustPath and 1.2 or PROBE_LENGTH
+    local openGround = not onStairs and not nearDoor and not doorAlignActive
+    local probeLength = trustPath and (openGround and 1.55 or 1.2) or PROBE_LENGTH
     state.detourFailTimer = math.max(0, (state.detourFailTimer or 0) - deltaTime)
     if state.water.exit or windowMode or state.dropVaultTimer > 0 or smartVaultKind or vaultHolding or climbingStairs then
         state.detourTimer = 0 -- straight at the ledge / the opening / over to the lower waypoint / smart vault / stair spine
@@ -908,7 +909,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         )
         if ctxOk then
             state.detourYaw = ctxYaw
-            state.detourTimer = trustPath and 0.50 or 0.80
+            state.detourTimer = trustPath and 0.55 or 0.85
             dx, dz = ctxDx, ctxDz
         else
             state.detourFailTimer = DETOUR_FAIL_COOLDOWN
@@ -919,8 +920,14 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     if not exit and not windowMode and not backtracking and state.dropVaultTimer <= 0 and state.detourTimer <= 0
         and not smartVaultKind and not vaultHolding then
         local wdx, wdz, wAvoided = LocalNav.WireAvoidSteer(feet, dx, dz)
-        if wAvoided and not cachedProbe(state, feet, wdx, wdz, CHEST_HEIGHT, math.min(probeLength, 1.1), "yield") then
-            dx, dz = wdx, wdz
+        if wAvoided then
+            if not cachedProbe(state, feet, wdx, wdz, CHEST_HEIGHT, math.min(probeLength, 1.1), "yield") then
+                dx, dz = wdx, wdz
+            elseif #state.crumbs >= 2 then
+                state.backtrackTo = state.crumbs[math.max(1, #state.crumbs - 1)]
+                state.backtrackTimer = 2.0
+                state.backtrackWater = false
+            end
         end
         local ydx, ydz, yielded, yscale = LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, doorAlignActive or nearDoor or onStairs)
         if yielded then
@@ -955,11 +962,15 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     end
     local facing = fx * dx + fz * dz
     if not keepView then
-        local cross = fx * dz - fz * dx
-        local step = TURN_RATE * deltaTime
-        state.viewYaw = wrapTwoPi(state.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
-        state.viewPitch += math.clamp(-state.viewPitch, -step, step)
+    local cross = fx * dz - fz * dx
+    local yawError = math.atan2(cross, facing)
+    local step = TURN_RATE * deltaTime
+    local gain = 1.0 - math.exp(-deltaTime / 0.055)
+    local yawStep = yawError * gain
+    state.viewYaw = wrapTwoPi(state.viewYaw + math.clamp(yawStep, -step, step))
+    state.viewPitch += math.clamp(-state.viewPitch, -step, step)
     end
+
 
     local move = bot.move
     -- (Swim exit, window, drop vault, low-obstacle vault: the shared jump cooldown keeps it to one press.)
@@ -1039,35 +1050,29 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
             state.jumpCooldown = 0.5
         end
     end
-    move.forward = (facing > 0.5 and 1.0 or 0.35) * yieldSpeedScale -- slow down while turning hard or yielding at doors
+    move.forward = (facing > 0.25 and 1.0 or 0.55) * yieldSpeedScale -- keep aggressive momentum around corners
     if vaultHolding then
         move.forward = 1.0
     elseif smartVaultKind and facing < LocalNav.VaultAlignCos() then
-        move.forward = math.min(move.forward, 0.45)
+        move.forward = math.min(move.forward, 0.55)
     end
-    -- Close to the point and not lined up: turn first, without overriding lower yield/vault alignment speeds.
-    if not vaultHolding and distance < 3.5 and facing < 0.78 and state.turnSlowTime < 0.6 then
-        move.forward = math.min(move.forward, math.max(0.55, facing))
+    -- Close to the point and sharply misaligned: brief turn step only when > 65 deg off-axis.
+    if not vaultHolding and distance < 2.2 and facing < 0.42 and state.turnSlowTime < 0.35 then
+        move.forward = math.min(move.forward, math.max(0.65, facing))
         state.turnSlowTime += deltaTime
-    elseif facing >= 0.78 or distance >= 3.5 then
+    elseif facing >= 0.42 or distance >= 2.2 then
         state.turnSlowTime = 0
     end
 
-    -- Sprint with responsive hysteresis: keep bots moving energetically through streets & objectives instead of
-    -- jogging slowly every time an objective script passes allowSprint=false at 15-30 m or after a mild corner.
+    -- Frantic sprint: bots sprint relentlessly whenever moving forward and not actively firing at a visible target,
+    -- eliminating slow walking on corners, stairs, or objective approaches.
     local runDistance = math.max(distance, state.sprintRunDistance or -1.0)
     state.sprintRunDistance = -1.0
     local engagedVisible = bot.combat ~= nil and bot.combat.targetVisible == true
-    local wantSprint = allowSprint or (not engagedVisible and runDistance > 5.5 and not backtracking)
-    if onStairs then
-        if not wantSprint or facing < 0.72 or distance < 2.2 then
-            state.sprinting = false
-        elseif facing > 0.88 and runDistance > 5.5 then
-            state.sprinting = true
-        end
-    elseif not wantSprint or facing < 0.50 or runDistance < 3.0 then
+    local wantSprint = allowSprint or (not engagedVisible and not backtracking)
+    if not wantSprint or facing < -0.10 or runDistance < 0.8 then
         state.sprinting = false
-    elseif facing > 0.78 and runDistance > 5.5 then
+    else
         state.sprinting = true
     end
     move.sprint = state.sprinting

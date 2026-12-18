@@ -858,7 +858,9 @@ local function updateLane(nav, waypoint, team)
         return
     end
     sx, sz = sx / length, sz / length
-    local query = vector.create(waypoint.x - sz * nav.laneOffset, waypoint.y + 0.5, waypoint.z + sx * nav.laneOffset)
+    local spread = length > 6.0 and 1.75 or 1.0
+    local laneShift = nav.laneOffset * spread
+    local query = vector.create(waypoint.x - sz * laneShift, waypoint.y + 0.5, waypoint.z + sx * laneShift)
     local onMesh = NavMesh:Snap(query)
     -- ...and only where it's walkable straight from both the leg's start and the waypoint, dry, and inside combat area:
     -- the chest ray alone passes over slopes the navmesh leaves out.

@@ -1,6 +1,6 @@
 -- Cover in a fight: hurt, pinned down or starting a fight at 12-70 m, a bot moves to a nearby spot with something in
 -- front of it and peeks over it (waist-high) or side-steps round it (a corner), ducking to reload or when pressed.
--- Done when pushed 2 m off it or after 15 s.
+-- Done when pushed 2 m off it or after 7.5 s so bots stay dynamic and never camp motionless forever.
 
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -187,7 +187,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     -- Hurt, pinned down, or a new fight (combat.engageCover, set by Firing): get behind cover before trading shots.
     if not c.active and not armed and not bot.move.prone and c.cooldown <= 0 and range > 12 and range < 70
         and (pressed or combat.engageCover) then
-        c.cooldown = 4.0
+        c.cooldown = 5.5
         c.forFight = not pressed
         combat.engageCover = false
         Stats.Add("coverSearches")
@@ -205,7 +205,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             c.timer, c.stay, c.duck, c.peek = 6.0, 0.0, 0.0, 0.0
         else
             -- Back off slightly longer on open ground with no cover within 8 m to avoid burning rays every 4 s.
-            c.cooldown = 6.5
+            c.cooldown = 7.5
         end
         Log.Limited("cover", string.format("%s %s at %.0f m from its enemy - %s", bot.name,
             health < 0.6 and string.format("hurt (%d%%)", math.floor(health * 100)) or c.forFight and "new fight" or "pinned down", range,
@@ -231,7 +231,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
         bot.move.prone = false
         return true
     end
-    if toSpot > 2.0 or c.stay > 15 then
+    if toSpot > 2.0 or c.stay > 7.5 then
         c.active, c.cooldown = false, 6.0 -- pushed off it, or held long enough
         return false
     end
@@ -273,7 +273,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
 end
 
 -- In cover with the enemy out of sight: stay ducked, watch where it was, peek once the duck is over. False when cover
--- is given up (2 m off, 15 s on it, or up 3 s with nothing in view). Keeps a duck from walking the bot out into the open.
+-- is given up (2 m off, 7.5 s on it, or up 2.5 s with nothing in view). Keeps a duck from walking the bot out into the open.
 function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
     local c = bot.cover
     local feet = transform.trans
@@ -290,13 +290,13 @@ function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
         end
     else
         c.peek -= deltaTime
-        if c.peek <= -3 then
+        if c.peek <= -2.5 then
             return false -- up a while and still nothing in view: the fight moved on
         end
     end
     -- Waist-high: crouch while ducked (never on the peek tick); corner cover steps behind the wall instead of crouching.
     bot.wantCrouch = c.duck > 0 and not corner
-    if c.stay > 15 then
+    if c.stay > 7.5 then
         return false
     end
     if combat.lastSeen then

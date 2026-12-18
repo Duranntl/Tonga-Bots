@@ -156,11 +156,11 @@ function Weapon.CheckAmmo(bot, combat, soldier, deltaTime)
 end
 
 -- Keeps the primary in hand (the sidearm once the primary is dry); a wrong slot gets one press, rechecked after 0.5 s.
--- While busy (gear, rocket, throw, revive) or a weapon key was pressed this tick, waits 1 s so that switch-back lands.
+-- While busy (gear, rocket, throw, revive) or a weapon key was pressed this tick, waits 0.35 s so that switch-back lands.
 function Weapon.EnsurePrimary(bot, combat, soldier, action, deltaTime, busy)
     combat.primaryCheckTimer -= deltaTime
     if busy or action.selectWeapon ~= 0 or action.gadget1 or action.gadget2 or action.medPouch then
-        combat.primaryCheckTimer = math.max(combat.primaryCheckTimer, 1.0)
+        combat.primaryCheckTimer = math.max(combat.primaryCheckTimer, 0.35)
         return
     end
     if combat.primaryCheckTimer > 0 then

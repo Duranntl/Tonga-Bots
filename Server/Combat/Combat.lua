@@ -48,9 +48,25 @@ local Combat = {}
 -- Steering's obstacle probe flags: the waist-high cover test before a crouch.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
-local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing an unsecured flag while fighting
-local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
-local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
+local FLAG_ATTACK_PUSH_MIN_ENEMY = 12.0 -- m minimum enemy range to keep pushing an unsecured flag while fighting
+local FLAG_ATTACK_PUSH_STOP_DIST = 5.0 -- m distance from flag goal where combat push stops
+local FLAG_PRONE_SUPPRESSION_MIN = 0.88 -- minimum suppression before a flag attacker drops prone
+local OBJECTIVE_SPRINT_PUSH_ENEMY_DIST = 62.0 -- m enemy range above which bots sprint flat-out to the objective instead of slow-walking
+
+-- Per-life human combat temperament so bots never move, pause, or shoot in lockstep:
+--   "rusher" (~38%): sprints between cover/objectives even mid-fight, firing snap bursts on the move
+--   "skirmisher" (~37%): mixes short sprint surges, diagonal strafe-jukes, and quick crouch snapshots
+--   "suppressor" (~25%): holds angles/cover and lays down longer bursts while teammates advance
+local function rollTemperament()
+    local r = math.random()
+    if r < 0.38 then
+        return "rusher", 0.65 + math.random() * 0.45
+    elseif r < 0.75 then
+        return "skirmisher", 0.80 + math.random() * 0.50
+    else
+        return "suppressor", 0.95 + math.random() * 0.60
+    end
+end
 local RUSH_ATTACK_PUSH_HYSTERESIS = 2.0 -- m exit margin below Rush.ATTACKER_PUSH_MIN_RANGE for the same target
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
@@ -137,6 +153,13 @@ local function newState()
         crouchRest = 0.0,         -- > 0: stay standing (a crouch just ended) - no stance bobbing
         movedLastTick = false,    -- walked / strafed last tick (aim error)
         suppressFireTime = 0.0,   -- seconds of suppressive fire at a just-lost target's spot
+        combatMoveDir = 0,        -- -1 left, 1 right, 0 brief pause during active combat footwork
+        combatMoveTimer = 0.0,    -- sustained combat strafe timer so bots keep moving while firing
+        combatFlankSide = (math.random() < 0.5) and -1 or 1, -- persistent lateral angle bias when advancing
+        combatFlankTimer = 2.0 + math.random() * 2.5,
+        temperament = "skirmisher",
+        reactionMult = 1.0,
+        sprintDashTimer = 0.0,    -- > 0: sprinting surge during combat advance; < 0: brief firing/strafe window
         flagPush = false,
         rushPush = false,
         rushPushTarget = nil,
@@ -178,6 +201,11 @@ function Combat.Reset(bot)
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
     combat.movedLastTick = false
     combat.closingIn, combat.flagPush = false, false
+    combat.combatMoveDir, combat.combatMoveTimer = 0, 0.0
+    combat.combatFlankSide = (math.random() < 0.5) and -1 or 1
+    combat.combatFlankTimer = 2.0 + math.random() * 2.5
+    combat.temperament, combat.reactionMult = rollTemperament()
+    combat.sprintDashTimer = (math.random() - 0.35) * 1.4
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
     combat.humanHit = nil
@@ -208,6 +236,14 @@ local function flagAttackGoal(bot, team, feet)
     if not p or not Points.IsCapturable(p) or Points.IsBase(p) or Points.Secured(p, team) then
         return nil
     end
+    -- Preserve active tactical flank waypoint while fighting so bots don't abandon flanking to run straight at the flag.
+    if flag.flankActive and flag.flankPoint and not BadGoals.Near(flag.flankPoint) then
+        local fdx = flag.flankPoint.x - feet.x
+        local fdz = flag.flankPoint.z - feet.z
+        if fdx * fdx + fdz * fdz > 36.0 then
+            return flag.flankPoint
+        end
+    end
     -- (flag.goal is only this flag's while goalFor says so: after a flag switch it still holds the old one.)
     local goal = (flag.goalFor == flag.key and flag.goal) or p.position
     if not goal then
@@ -223,29 +259,31 @@ end
 
 -- Stance while fighting: prone past 45 m (unless pushing an unsecured flag) or under heavy suppression (3-6 s);
 -- crouch at 15-45 m only behind waist-high cover (4-8 s, then 6-10 s standing), via the pose setter, never the button.
--- Hold position; strafe taps only between bursts (moving widens the gun's spread).
+-- Keep dynamic footwork (strafing and advancing on objectives) instead of standing frozen while firing.
 local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local move = bot.move
     local range = aim.distance
     if combat.proneHold <= 0 and combat.reactionTimer <= 0 then
-        local openProne = not attackingFlag and range > 45 and math.random() < 0.12 * deltaTime
-        local suppressedProne = combat.suppression > FLAG_PRONE_SUPPRESSION_MIN and math.random() < 0.6 * deltaTime
+        local openProne = not attackingFlag and range > 58 and math.random() < 0.08 * deltaTime
+        local suppressedProne = combat.suppression > FLAG_PRONE_SUPPRESSION_MIN and math.random() < 0.5 * deltaTime
         if openProne or suppressedProne then
-            combat.proneHold = 3 + math.random() * 3
+            combat.proneHold = 2.5 + math.random() * 2.5
             Stats.Add("proneHolds")
             Log.Limited("prone", string.format("%s going prone for %.1f s at %.1f m (suppression %.2f)", bot.name, combat.proneHold, range, combat.suppression))
         end
     end
+    local temp = combat.temperament or "skirmisher"
     local wasCrouching = combat.crouchHold > 0
     combat.crouchHold -= deltaTime
     if wasCrouching and combat.crouchHold <= 0 then
-        combat.crouchRest = 6 + math.random() * 4
+        combat.crouchRest = (temp == "suppressor" and 3.5 or 5.0) + math.random() * 3.5
     end
     combat.crouchRest -= deltaTime
     local prone = combat.proneHold > 0
     if not prone and combat.crouchHold <= 0 and combat.crouchRest <= 0 and combat.reactionTimer <= 0 then
         local coverAhead = false
-        if range > 15 and range < 45 and math.random() < 0.15 * deltaTime then
+        local crouchChance = temp == "suppressor" and 0.28 or temp == "skirmisher" and 0.14 or 0.06
+        if range > 14 and range < 55 and math.random() < crouchChance * deltaTime then
             local waist = me.feet + vector.create(0, 0.8, 0)
             local out = waist + vector.create(aim.dx / aim.horizontal * 2.5, 0, aim.dz / aim.horizontal * 2.5)
             coverAhead = RaycastManager:Raycast(waist, out, OBSTACLE_FLAGS, 0.98) ~= nil
@@ -254,7 +292,7 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
             end
         end
         if coverAhead then
-            combat.crouchHold = 4 + math.random() * 4
+            combat.crouchHold = (temp == "suppressor" and 3.0 or 1.4) + math.random() * 2.6
             Stats.Add("crouches")
             Log.Limited("crouch", string.format("%s crouching behind cover for %.1f s at %.1f m", bot.name, combat.crouchHold, range))
         end
@@ -267,9 +305,79 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     bot.wantCrouch = not prone and combat.crouchHold > 0
     move.prone = prone
     move.forward = 0
-    if not prone and not bot.action.fire and combat.burstShotsLeft <= 0 and math.random() < 0.6 * deltaTime then
-        move.strafe = math.random() < 0.5 and -0.8 or 0.8
-        Stats.Add("strafes")
+    move.sprint = false
+    if not prone then
+        -- Refresh persistent lateral flank bias when advancing so bots curve/slice angles instead of running straight.
+        combat.combatFlankTimer = (combat.combatFlankTimer or 2.5) - deltaTime
+        if combat.combatFlankTimer <= 0.0 then
+            combat.combatFlankSide = (math.random() < 0.72) and (combat.combatFlankSide or 1) or -(combat.combatFlankSide or 1)
+            combat.combatFlankTimer = 2.2 + math.random() * 2.8
+        end
+        combat.combatMoveTimer = (combat.combatMoveTimer or 0.0) - deltaTime
+        if combat.combatMoveTimer <= 0.0 then
+            -- Suppressors hold brief firing angles more often; rushers and skirmishers stay constantly mobile.
+            local holdChance = temp == "suppressor" and 0.42 or temp == "skirmisher" and 0.16 or 0.08
+            if combat.combatMoveDir ~= 0 and math.random() < holdChance then
+                combat.combatMoveDir = 0
+                combat.combatMoveTimer = 0.25 + math.random() * 0.45
+            else
+                local flankBias = combat.combatFlankSide or 1
+                if range > 14.0 then
+                    -- 76% toward persistent flank side to carve an angle around cover, 24% counter-strafe juke
+                    combat.combatMoveDir = (math.random() < 0.76) and flankBias or -flankBias
+                else
+                    combat.combatMoveDir = (math.random() < 0.5) and -1 or 1
+                end
+                -- Verify lateral clearance (~2.4 m); flip side if blocked by a wall/rock
+                local rx, rz = -me.fwdZ, me.fwdX
+                local sideFrom = me.feet + vector.create(0, 0.9, 0)
+                local sideTo = sideFrom + vector.create(rx * combat.combatMoveDir * 2.4, 0, rz * combat.combatMoveDir * 2.4)
+                if RaycastManager:Raycast(sideFrom, sideTo, OBSTACLE_FLAGS, 0.98) ~= nil then
+                    combat.combatMoveDir = -combat.combatMoveDir
+                    combat.combatFlankSide = combat.combatMoveDir
+                end
+                combat.combatMoveTimer = (temp == "rusher" and 0.45 or 0.55) + math.random() * 0.75
+                Stats.Add("strafes")
+            end
+        end
+        if combat.combatMoveDir ~= 0 then
+            move.strafe = combat.combatMoveDir * (bot.wantCrouch and 0.62 or 0.94)
+        end
+        -- Fluid human-like sprint-and-burst rhythm: minimal pause between stopping sprint to shoot and resuming sprint.
+        if combat.sprintDashTimer > 0 then
+            combat.sprintDashTimer -= deltaTime
+            if combat.sprintDashTimer <= 0 then
+                combat.sprintDashTimer = -(0.20 + math.random() * (temp == "rusher" and 0.32 or 0.55))
+            end
+        else
+            combat.sprintDashTimer += deltaTime
+            if combat.sprintDashTimer >= 0 then
+                local dashChance = temp == "rusher" and 0.92 or temp == "skirmisher" and 0.72 or 0.30
+                if math.random() < dashChance then
+                    combat.sprintDashTimer = (temp == "rusher" and 1.05 or 0.75) + math.random() * 1.15
+                else
+                    combat.sprintDashTimer = -(0.22 + math.random() * 0.40)
+                end
+            end
+        end
+        local betweenBursts = combat.burstShotsLeft <= 0 and not (bot.action and bot.action.reload)
+        local canSprintDash = (combat.sprintDashTimer > 0 or (attackingFlag and betweenBursts))
+            and not bot.wantCrouch and combat.suppression < 0.72 and betweenBursts
+        if attackingFlag and range > 10.0 and not bot.wantCrouch then
+            move.forward = 0.92
+            if canSprintDash and range > 15.0 then
+                move.sprint = true
+                move.strafe *= 0.45
+            end
+        elseif range > 18.0 and not bot.wantCrouch and combat.suppression < 0.62 and temp ~= "suppressor" then
+            move.forward = temp == "rusher" and 0.92 or 0.80
+            if canSprintDash and range > 22.0 then
+                move.sprint = true
+                move.strafe *= 0.45
+            end
+        elseif range < 6.0 and not attackingFlag and temp ~= "rusher" then
+            move.forward = -0.50
+        end
     end
 end
 
@@ -303,7 +411,7 @@ local function clearZoom(combat)
     combat.zoomHeld = 0.0
 end
 
--- A visible enemy: close in on a path past the gun's effective range, else aim, fire and hold position.
+-- A visible enemy: close in on a path past the gun's effective range, else aim, fire and keep moving.
 local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     local live = Weapon.Live(soldier)
     local info = live and Weapon.Info(bot, combat, live) or nil
@@ -329,14 +437,15 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
                     return "navigate", supplier, true
                 end
             end
-            -- A Rush attacker with an MCOM to arm walks to that instead.
+            -- A Rush attacker with an MCOM to arm walks to its tactical approach point (flank waypoint or MCOM) instead.
             local mcom = GameMode.IsRushLike() and Rush.AttackTarget(bot, feet) or nil
             if mcom then
+                local approachPos = Rush.GetApproachGoal and Rush.GetApproachGoal(bot, feet, mcom) or mcom.position
                 Stats.Add("closingInToMcomTicks")
-                return "navigate", mcom.position, true
+                return "navigate", approachPos, true
             end
             Stats.Add("closingInTicks")
-            return "navigate", target.position, false
+            return "navigate", target.position, true
         end
         combat.closingIn = false
         combat.closingInEndedAt = Clock.now
@@ -347,6 +456,10 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     local aim = Aiming.Aim(bot, combat, me, target, deltaTime)
     if not aim then
         clearZoom(combat)
+        return "hold"
+    end
+    if Grenades.TryAttackEnemy(bot, soldier, combat, me, target, aim, alive, deltaTime) then
+        Grenades.Update(bot, soldier, me, deltaTime)
         return "hold"
     end
     Stats.Add("fightTicks")
@@ -436,16 +549,43 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
             end
         elseif combat.rushPush then
             bot.cover.active = false
+            -- Far off, or in a sprint surge between bursts: run to the MCOM instead of walking while fighting.
+            local temp = combat.temperament or "skirmisher"
+            local sprintCutoff = temp == "rusher" and 34.0 or temp == "skirmisher" and 48.0 or OBJECTIVE_SPRINT_PUSH_ENEMY_DIST
+            local dashSprint = combat.sprintDashTimer > 0 and aim.distance > 22.0 and combat.burstShotsLeft <= 0 and combat.suppression < 0.65
+            local rushApproachPos = Rush.GetApproachGoal and Rush.GetApproachGoal(bot, me.feet, attackTarget) or attackTarget.position
+            if (aim.distance > sprintCutoff or dashSprint) and combat.suppression < 0.75 and temp ~= "suppressor" then
+                Rush.StopPushing(bot)
+                bot.action.zoom = false
+                bot.action.fire = false
+                clearZoom(combat)
+                combat.burstShotsLeft = 0
+                return "navigate", rushApproachPos, true
+            end
             pushing = Rush.AttackerPush(bot, me.transform, deltaTime)
             if pushing then
-                -- On its feet, walking while it fights.
+                -- On its feet, advancing while it fights.
                 combat.proneHold = 0
                 move.prone = false
                 combat.crouchHold = 0
                 bot.wantCrouch = false
             end
         elseif combat.flagPush then
-            pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime)
+            -- Far off, or in a sprint surge between bursts: run to the flag instead of walking while fighting.
+            local temp = combat.temperament or "skirmisher"
+            local sprintCutoff = temp == "rusher" and 26.0 or temp == "skirmisher" and 36.0 or 48.0
+            local dashSprint = (combat.sprintDashTimer > 0 or combat.burstPause > 0.05) and aim.distance > 15.0
+                and combat.burstShotsLeft <= 0 and combat.suppression < 0.72
+            if (aim.distance > sprintCutoff or dashSprint) and combat.suppression < 0.78 and temp ~= "suppressor" then
+                Rush.StopPushing(bot)
+                bot.action.zoom = false
+                bot.action.fire = false
+                clearZoom(combat)
+                combat.burstShotsLeft = 0
+                Stats.Add("flagAttackPushTicks")
+                return "navigate", flagGoal, true
+            end
+            pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime, dashSprint)
             if pushing then
                 combat.proneHold = 0
                 move.prone = false
@@ -468,18 +608,30 @@ end
 
 -- No enemy in sight, one just lost or heard: aim at where it was and edge toward it. Within 1.2 s of losing one 8-60 m
 -- away, an automatic with ammo fires one short suppressing burst there (never through a teammate). True while watching.
-local function watchLastSeen(bot, combat, soldier, me, alive, deltaTime)
+local function watchLastSeen(bot, combat, soldier, me, alive, deltaTime, objective)
     -- Enemy ducked into cover within grenade range: flush it out.
     if Grenades.Flush(bot, soldier, combat, me, alive, deltaTime) then
         Grenades.Update(bot, soldier, me, deltaTime)
         return true
+    end
+    local sinceLost = combat.lostTargetId ~= nil and (Clock.now - combat.lostTargetAt) or 1e9
+    local justLost = sinceLost < 0.70
+    local distToSpot = math.sqrt((combat.lastSeen.x - me.feet.x) ^ 2 + (combat.lastSeen.z - me.feet.z) ^ 2)
+    -- Do not freeze or slow-walk for seconds after losing sight of an enemy or hearing distant gunfire:
+    -- immediately resume sprinting toward the objective unless directly under fire.
+    if objective ~= nil and not justLost and combat.attackerTimer <= 0 then
+        combat.lastSeenTimer = 0
+        return false
+    end
+    if not justLost and distToSpot >= 12.0 and combat.attackerTimer <= 0 then
+        return false
     end
     local facing, distance = Aiming.Watch(bot, me, combat.lastSeen, deltaTime)
     if not facing then
         return false
     end
     local move, action = bot.move, bot.action
-    move.forward = (distance > 6 and facing > 0.7) and 0.4 or 0
+    move.forward = (distance > 6 and facing > 0.7) and 0.65 or 0
     Stats.Add("lastSeenTicks")
     local justLost = combat.lostTargetId ~= nil and Clock.now - combat.lostTargetAt < 1.2
     if not justLost then
@@ -623,7 +775,8 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             return "hold"
         end
     end
-    if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime) then
+    if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime)
+        or (objective ~= nil and Grenades.TryObjectiveAssault(bot, soldier, combat, me, objective, alive, deltaTime)) then
         Grenades.Update(bot, soldier, me, deltaTime)
         return "hold"
     end
@@ -656,7 +809,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         end
         cover.active, cover.cooldown = false, 6.0
     end
-    if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime) then
+    if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime, objective) then
         return "hold"
     end
     return "order"
@@ -733,8 +886,15 @@ local function onDamage(soldier, info, giverInfo)
                 and not Build.Busy(victim) and Clock.now - (victim.wireMarkAt or -1e9) > 1.0 then
                 victim.wireMarkAt = Clock.now
                 LocalNav.NoteWireSpot(at, 300.0)
-                victim.wireBackoff = { point = at, untilAt = Clock.now + 0.65 }
-                NavMesh:MarkHardBlocked(at, 2.2, 300)
+                victim.wireBackoff = { point = at, untilAt = Clock.now + 1.35 }
+                NavMesh:MarkHardBlocked(at, 2.5, 300)
+                if victim.steer and victim.steer.crumbs and #victim.steer.crumbs >= 2 then
+                    local backCrumb = victim.steer.crumbs[math.max(1, #victim.steer.crumbs - 1)]
+                    victim.steer.backtrackTo = backCrumb
+                    victim.steer.backtrackTimer = 2.2
+                    victim.steer.backtrackWater = false
+                    victim.steer.detourTimer = 0
+                end
                 if victim.nav then
                     victim.nav.stuck = true
                 end
