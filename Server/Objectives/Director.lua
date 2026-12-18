@@ -129,13 +129,20 @@ local function updateTeam(team, units, objectives, logNow)
             counts[best] += 1
         end
     else
-        -- Guards: keep posted guards on flags still held (within the caps), then fill contested / nearby held flags.
-        -- On a single-hostile Conquest front (heldCount >= 1), cap the assault blob so excess bots screen the frontline flag.
-        local budget = math.min(n // 3, n - 1)
-        if singleFrontHeld and n >= 12 then
-            local maxAssault = math.max(10, math.min(13, math.ceil(n * 0.52)))
-            budget = math.min(n - 1, math.max(budget, n - maxAssault))
+        -- Guards: keep passive garrison at 10% and only post defenders on held flags that are threatened or have
+        -- enemies spotted nearby; calm held flags release all bots to join the assault immediately.
+        local flagActive = {}
+        local anyActiveHeld = false
+        for f = 1, nf do
+            if held(f) then
+                local spotRange = math.max(Points.Radius(objectives[f]) * 1.8, 32.0)
+                local active = contested(f) or Points.Threatened(objectives[f], team)
+                    or Perception.NearestSpotted(team, objectives[f].position, 12.0, spotRange) ~= nil
+                flagActive[f] = active
+                anyActiveHeld = anyActiveHeld or active
+            end
         end
+        local budget = anyActiveHeld and math.min(math.max(1, math.floor(n * 0.10)), n - 1) or 0
         for _, u in ipairs(units) do
             local o = u.bot.objective
             local f = indexOf(o.directorKey)
@@ -145,7 +152,7 @@ local function updateTeam(team, units, objectives, logNow)
                 u.capture = current
             elseif f and capturing(u, objectives[f], team) then
                 u.capture = f
-            elseif budget > 0 and o.directorRole == 2 and f and held(f) and guards[f] < guardCap(f) then
+            elseif budget > 0 and o.directorRole == 2 and f and held(f) and flagActive[f] and guards[f] < guardCap(f) then
                 u.used = true
                 guards[f] += 1
                 counts[f] += 1
@@ -155,14 +162,13 @@ local function updateTeam(team, units, objectives, logNow)
         while budget > 0 do
             local bestUnit, bestFlag, bestScore = nil, nil, math.huge
             for f = 1, nf do
-                if held(f) and guards[f] < guardCap(f) then
-                    local maxGuardDist = (singleFrontHeld and f == singleFrontHeld) and 220 or 150
+                if held(f) and flagActive[f] and guards[f] < guardCap(f) then
+                    local maxGuardDist = 160
                     for _, u in ipairs(units) do
                         if not u.used and not u.capture then
                             local d = flat(objectives[f].position, u.position)
                             if d <= maxGuardDist then
                                 local score = d - (guards[f] > 0 and 250 or 0) - (contested(f) and 300 or 0)
-                                    - ((singleFrontHeld and f == singleFrontHeld) and 180 or 0)
                                 if score < bestScore then
                                     bestUnit, bestFlag, bestScore = u, f, score
                                 end

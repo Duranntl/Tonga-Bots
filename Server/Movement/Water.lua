@@ -10,8 +10,9 @@ local Water = {}
 
 -- The game's swim rule (DefaultSoldierPhysics.xml): swim from feet EnterSwimStateDepth under the surface until less than
 -- ExitSwimStateDepth under it. So water is too deep to stand in where the ground is 1.4 m+ under the surface.
-local SWIM_DEPTH = 1.4      -- EnterSwimStateDepth
-local SWIM_EXIT_DEPTH = 0.8 -- ExitSwimStateDepth
+local SWIM_DEPTH = 1.4         -- EnterSwimStateDepth
+local SWIM_EXIT_DEPTH = 0.8    -- ExitSwimStateDepth
+local SHALLOW_EXIT_DEPTH = 0.45 -- Hysteresis exit threshold: clearly wading ashore, well clear of SWIM_DEPTH
 
 local GROUND_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -131,6 +132,12 @@ end
 function Water.InWater(x, feetY, z)
     local depth, surface = Water.Depth(x, feetY, z)
     return surface ~= nil and depth >= SWIM_DEPTH and surface - feetY > SWIM_EXIT_DEPTH and surface - feetY < 6.0
+end
+
+-- Shallow enough to stand/walk ashore (hysteresis below SWIM_DEPTH so wading bots don't bounce on the 1.4 m contour).
+function Water.IsShallowOrDry(x, feetY, z)
+    local depth, surface = Water.Depth(x, feetY, z)
+    return surface == nil or depth <= SHALLOW_EXIT_DEPTH or surface - feetY <= 0.35
 end
 
 -- A point whose ground is too deep under the game's water to stand on (a goal or waypoint out in the canal).
@@ -259,13 +266,16 @@ local function scanExits(feet, state, gdx, gdz, distances, minForwardDot, team)
                             blockedExitDirections[k] = true
                             Stats.Add("swimExitRemoteSnaps")
                             break
-                        elseif not meshSq or meshSq > EXIT_MESH_RADIUS ^ 2 or Water.Depth(x, landY, z) >= SWIM_EXIT_DEPTH
+                        elseif not meshSq or meshSq > EXIT_MESH_RADIUS ^ 2 or Water.Depth(x, landY, z) > SHALLOW_EXIT_DEPTH
                             or Water.IsWaterAt(x + dx * 0.9, landY, z + dz * 0.9) then
                             Stats.Add("swimExitsOffMesh")
                         else
-                            -- A reachable ramp in this sweep takes priority over a short swim to a high wall.
+                            -- A reachable ramp in this sweep takes priority over a short swim to a high wall. Genuinely dry
+                            -- ground beats a wet edge, and the goal's direction across channels weighs more.
                             local climbPenalty = steep and (rise - EXIT_STEEP_RISE) * 20.0 or 0.0
-                            local score = distance - 3.0 * forwardDot + climbPenalty
+                            local spotDepth, spotSurface = Water.Depth(x, landY, z)
+                            local dryBonus = (spotSurface == nil or spotDepth <= 0.10) and -4.5 or 0.0
+                            local score = distance - 5.5 * forwardDot + climbPenalty + dryBonus
                             local better = (bestSteep and not steep) or (bestSteep == steep and score < bestScore)
                             if better and (not team or not Game:IsOutsideCombatArea(land, team)) then
                                 best, bestScore, bestSteep = land, score, steep
