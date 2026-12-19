@@ -391,7 +391,16 @@ function Bot:Update(deltaTime, soldier, alive)
             branch = "objective"
             Stats.Add("movingTicks")
         else
-            branch = "nothing" -- (no objective and no enemy known: it stands)
+            local roam = self:RoamGoal(feet)
+            if roam then
+                branch = "roam fallback"
+                self.objective.why = "tactical sector patrol"
+                self.objective.activity = "patrolling sector"
+                Navigator.NavigateTo(self, transform, roam, deltaTime, true)
+                Stats.Add("movingTicks")
+            else
+                branch = "nothing"
+            end
         end
         Perf.Stop("objectiveMove", objectiveStart) -- (TEST PERF: inside "movement"; its navigation also in "navigator")
     elseif goal then
@@ -459,18 +468,19 @@ function Bot:ApplySeparation(transform, alive)
     local move = self.move
     local alongRight = -(pushX * r.x + pushZ * r.z) / rowR
     local alongForward = (pushX * f.x + pushZ * f.z) / rowF
-    local strafeGain = space > 2.0 and 1.35 or 2.0
-    move.strafe = math.clamp(move.strafe + alongRight * strafeGain, -1, 1)
+    local strafeGain = move.sprint and 0.45 or (space > 2.0 and 1.35 or 2.0)
+    local strafeCap = move.sprint and 0.35 or 1.0
+    move.strafe = math.clamp(move.strafe + alongRight * strafeGain, -strafeCap, strafeCap)
     Stats.Add("separationTicks")
     if space > 2.0 then
         Stats.Add("navAntiClumpPushes")
     end
     self.separationYield = alongForward < 0 and yieldAhead and Clock.now or self.separationYield
-    if alongForward < 0 and yieldAhead and nearest < 1.6 then
+    if alongForward < 0 and yieldAhead and nearest < (move.sprint and 1.05 or 1.6) then
         if move.forward > 0 then
-            move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone right in front: ease off
+            move.forward = math.max(move.forward + alongForward * (move.sprint and 0.8 or 2.0), move.sprint and 0.65 or 0)
         end
-        if nearest < 0.9 then
+        if nearest < 0.85 then
             move.forward = math.min(move.forward, -0.5) -- body to body: step back to make room (a sidestep alone does nothing in a doorway)
         end
         Stats.Add("separationYields")
@@ -690,10 +700,26 @@ function Bot:ApplyInput()
     if not self.sentLevels then
         self.sentLevels = {}
     end
-    self:SetLevel(EntryInputActionEnum.EIAThrottle, move.forward)
+    local seatedMove = (self.drive ~= nil and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") or self.flight ~= nil
+    local fwd, str = move.forward, move.strafe
+    if not seatedMove then
+        if move.sprint and fwd > 0.5 then
+            -- Keep EIAThrottle at full 1.0 during sprint so lateral separation strafe never drops Frostbite sprint.
+            fwd = 1.0
+            str = math.clamp(str, -0.30, 0.30)
+        else
+            local magSq = fwd * fwd + str * str
+            if magSq > 1.0 then
+                local invMag = 1.0 / math.sqrt(magSq)
+                fwd = fwd * invMag
+                str = str * invMag
+            end
+        end
+    end
+    self:SetLevel(EntryInputActionEnum.EIAThrottle, fwd)
     -- Back sends EIABrake with throttle -1, as a human's key does: a vehicle reverses on the brake, not on throttle alone.
-    self:SetLevel(EntryInputActionEnum.EIABrake, move.forward < 0 and -move.forward or 0)
-    self:SetLevel(EntryInputActionEnum.EIAStrafe, move.strafe)
+    self:SetLevel(EntryInputActionEnum.EIABrake, fwd < 0 and -fwd or 0)
+    self:SetLevel(EntryInputActionEnum.EIAStrafe, str)
     -- A vehicle's steering: ground vehicles steer with EIAYaw (Movement/Driving.lua).
     self:SetLevel(EntryInputActionEnum.EIAYaw, move.turn)
     self:SetLevel(EntryInputActionEnum.EIAPitch, move.pitch or 0)

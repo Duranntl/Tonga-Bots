@@ -6,7 +6,9 @@ local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
+local LocalNav = require('../Movement/LocalNav')
 local Navigator = require('../Movement/Navigator')
+local BadGoals = require('../Movement/BadGoals')
 local Routes = require('../Movement/Routes')
 local Perception = require('../Combat/Perception')
 local Water = require('../Movement/Water')
@@ -36,9 +38,12 @@ local PROBE_REACH = 0.98
 
 -- An attacker whose MCOM can be armed keeps walking to it while fighting an enemy further than this (m); a closer one
 -- is fought standing (walking while firing ruins the hit rate up close, and attackers that stopped stalled short).
-Rush.ATTACKER_PUSH_MIN_RANGE = 40.0
+Rush.ATTACKER_PUSH_MIN_RANGE = 22.0
 -- Of those, the share that are "aggressive" (drawn each life): no new cover at all; the others only below 40% health.
-local AGGRESSIVE_ATTACKER_RATIO = 0.5
+local AGGRESSIVE_ATTACKER_RATIO = 0.85
+local RUSH_FLANK_MIN_DIST = 30.0
+local RUSH_FLANK_PROB = 0.76
+local RUSH_DEEP_WRAP_PROB = 0.30
 
 -- One soldier at the button: key -> { playerId, distance, at } (see the claim rule below).
 local claims = {}
@@ -69,6 +74,100 @@ local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
 
+local function isValidRushFlankPoint(pt, feet, team)
+    if not pt or BadGoals.Near(pt) then
+        return false
+    end
+    if Water and ((Water.IsDeep and Water.IsDeep(pt)) or (Water.Near and Water.Near(pt))) then
+        return false
+    end
+    if math.abs(pt.y - feet.y) > 14.0 then
+        return false
+    end
+    if Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(pt, team) then
+        return false
+    end
+    return true
+end
+
+-- Generates a 1-stage or 2-stage flanking approach to an MCOM so attackers split across left, right, and rear/side
+-- lanes instead of running down the central killzone in single file.
+local function buildRushFlank(bot, feet, targetPos, team)
+    local dist = flat(feet, targetPos)
+    if dist < RUSH_FLANK_MIN_DIST or not NavMesh:IsAvailable() then
+        return nil, 0, 1
+    end
+    local dx = (targetPos.x - feet.x) / dist
+    local dz = (targetPos.z - feet.z) / dist
+    local rx, rz = -dz, dx
+
+    local preferredSide = ((bot.player and bot.player.id or 0) % 2 == 0) and -1 or 1
+    if math.random() < 0.35 then
+        preferredSide = -preferredSide
+    end
+    local deepWrap = dist > 52.0 and math.random() < RUSH_DEEP_WRAP_PROB
+    local wp1, latOut, chosenSide = nil, 0.0, preferredSide
+
+    if LocalNav.PickOnlineFlank then
+        local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, targetPos, team, math.min(dist, 95.0), true)
+        if onMesh and isValidRushFlankPoint(onMesh, feet, team) then
+            wp1 = onMesh
+            latOut = out or 0.0
+            chosenSide = side or preferredSide
+        end
+    end
+
+    if not wp1 then
+        local maxSpread = math.min(62.0, dist * 0.72)
+        local minSpread = math.min(18.0, maxSpread * 0.55)
+        local sides = { preferredSide, -preferredSide }
+        local fwdFractions = deepWrap and { 0.50, 0.62 } or { 0.56, 0.68, 0.45 }
+        local latScales = { 0.85, 0.60, 1.0, 0.40 }
+
+        for _, s in ipairs(sides) do
+            for _, fwdF in ipairs(fwdFractions) do
+                for _, latF in ipairs(latScales) do
+                    local lateral = s * (minSpread + (maxSpread - minSpread) * latF)
+                    local cx = feet.x + dx * (dist * fwdF) + rx * lateral
+                    local cz = feet.z + dz * (dist * fwdF) + rz * lateral
+                    local probeY = feet.y * (1.0 - fwdF) + targetPos.y * fwdF
+                    local snapped = NavMesh:Snap(vector.create(cx, probeY + 1.0, cz))
+                    if snapped and isValidRushFlankPoint(snapped, feet, team) and flat(snapped, feet) > 14.0 then
+                        wp1 = snapped
+                        latOut = lateral
+                        chosenSide = s
+                        break
+                    end
+                end
+                if wp1 then
+                    break
+                end
+            end
+            if wp1 then
+                break
+            end
+        end
+    end
+
+    if not wp1 then
+        return nil, 0, 1
+    end
+
+    local waypoints = { wp1 }
+    if deepWrap then
+        local absLat = math.max(20.0, math.min(math.abs(latOut) * 1.12, dist * 0.58))
+        local hookFwd = 0.90 + math.random() * 0.15
+        local hx = feet.x + dx * (dist * hookFwd) + rx * (chosenSide * absLat)
+        local hz = feet.z + dz * (dist * hookFwd) + rz * (chosenSide * absLat)
+        local wp2 = NavMesh:Snap(vector.create(hx, targetPos.y + 1.0, hz))
+        if wp2 and isValidRushFlankPoint(wp2, feet, team) and flat(wp2, wp1) > 12.0 and flat(wp2, targetPos) > 10.0 then
+            table.insert(waypoints, wp2)
+        end
+    end
+
+    return waypoints, latOut, chosenSide
+end
+
 function Rush.Reset()
     claims, learnedReach, outerSpots, smokedAt, floorChecked = {}, {}, {}, {}, {}
     outerNext = 1
@@ -87,12 +186,78 @@ function Rush.NewState()
         outerFor = nil, outerUntil = 0.0, outer = nil,
         reachFor = nil, reach = 2.5,
         sideActive = false, side = 0.0,
+        flankFor = nil, flankActive = false, flankDone = false, flankPoint = nil,
+        flankWaypoints = nil, flankIndex = 1,
         ringTime = 0.0,
         next = nil, nextTimer = 0.0, nextLogged = nil,
         -- This life: aggressive attacker (no new cover while pushing), and whether its push was logged.
         aggressive = math.random() < AGGRESSIVE_ATTACKER_RATIO,
         pushLogged = false,
     }
+end
+
+-- Returns the bot's active flank waypoint while approaching an MCOM to arm, or target.position once close.
+function Rush.GetApproachGoal(bot, feet, target)
+    if not target then
+        return nil
+    end
+    local o = bot and bot.objective
+    local state = o and o.rush
+    if not state then
+        return target.position
+    end
+    local team = bot.player.teamId
+    local distToTarget = flat(target.position, feet)
+
+    if state.flankFor ~= target.key then
+        state.flankFor = target.key
+        state.flankActive = false
+        state.flankDone = false
+        state.flankPoint = nil
+        state.flankWaypoints = nil
+        state.flankIndex = 1
+        if distToTarget > RUSH_FLANK_MIN_DIST and math.random() < RUSH_FLANK_PROB then
+            local waypoints, out, side = buildRushFlank(bot, feet, target.position, team)
+            if waypoints and #waypoints > 0 then
+                state.flankWaypoints = waypoints
+                state.flankIndex = 1
+                state.flankPoint = waypoints[1]
+                state.flankActive = true
+                state.flankDone = true
+                Stats.Add("rushFlankRoutes")
+                Log.Limited("rush flank", string.format("%s flanking MCOM (%d-stage): %.0f m to the %s from %.0f m out",
+                    bot.name, #waypoints, math.abs(out), side < 0 and "left" or "right", distToTarget))
+            end
+        end
+    end
+
+    if state.flankActive and state.flankPoint then
+        local toFlank = flat(state.flankPoint, feet)
+        local flankToTarget = flat(state.flankPoint, target.position)
+        local isFinalStage = not state.flankWaypoints or state.flankIndex >= #state.flankWaypoints
+        local passedSingleStage = isFinalStage and (#(state.flankWaypoints or {}) == 1) and (distToTarget < flankToTarget * 0.90)
+        local badOrStuck = BadGoals.Near(state.flankPoint) or (bot.steer and (bot.steer.stuckStreak or 0) >= 3)
+
+        if badOrStuck then
+            state.flankActive = false
+            state.flankPoint = nil
+            state.flankWaypoints = nil
+            state.flankIndex = 1
+        elseif toFlank < 9.0 or passedSingleStage or distToTarget < 18.0 then
+            if state.flankWaypoints and state.flankIndex < #state.flankWaypoints and distToTarget >= 18.0 then
+                state.flankIndex += 1
+                state.flankPoint = state.flankWaypoints[state.flankIndex]
+            else
+                state.flankActive = false
+                state.flankPoint = nil
+            end
+        end
+        if state.flankActive and state.flankPoint then
+            return state.flankPoint
+        end
+    end
+
+    return target.position
 end
 
 local function find(key)
@@ -110,7 +275,7 @@ local PUSH_RANGE = 120.0
 
 -- Walks at point with forward / strafe against the body's facing, the view left on the fight. False when there's
 -- nowhere to step (on it, no facing, water ahead).
-local function stepToward(bot, transform, point)
+local function stepToward(bot, transform, point, allowSprint)
     local feet = transform.trans
     local dx, dz = point.x - feet.x, point.z - feet.z
     local d = math.sqrt(dx * dx + dz * dz)
@@ -119,13 +284,14 @@ local function stepToward(bot, transform, point)
     if d < 0.5 or rowF < 1e-3 or rowR < 1e-3 then
         return false
     end
-    if not bot.steer.water.swimming and not Water.InWater(feet.x, feet.y, feet.z)
-        and Water.IsWaterAt(feet.x + dx / d * 1.5, feet.y, feet.z + dz / d * 1.5) then
-        return false -- not into the water
+    if not bot.steer.water.swimming and Water.StepIntoWater(feet, dx / d, dz / d) then
+        return false -- avoid sheer drops into deep water (canal quays), while allowing wadeable river crossings
     end
-    bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
-    bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR) -- (as Cover's stepToward: strafe against row 0)
-    bot.move.sprint = false
+    local fwd = (dx * f.x + dz * f.z) / (d * rowF)
+    local str = -(dx * r.x + dz * r.z) / (d * rowR) -- (as Cover's stepToward: strafe against row 0)
+    bot.move.forward = fwd
+    bot.move.strafe = str
+    bot.move.sprint = (allowSprint == true) and fwd > 0.55 and not bot.move.prone and not bot.wantCrouch
     return true
 end
 
@@ -142,7 +308,7 @@ end
 
 -- The push itself: along its own navmesh path to `goal`, as forward / strafe so the aim stays on the enemy.
 -- Also how a bot gets to its cover spot (Cover.lua). True when it set a move this tick.
-function Rush.PushTo(bot, transform, goal, deltaTime)
+function Rush.PushTo(bot, transform, goal, deltaTime, allowSprint)
     local state = bot and bot.objective and bot.objective.rush
     if not state or not goal then
         return false
@@ -217,7 +383,7 @@ function Rush.PushTo(bot, transform, goal, deltaTime)
         end
         nextPoint = goal
     end
-    return stepToward(bot, transform, nextPoint)
+    return stepToward(bot, transform, nextPoint, allowSprint)
 end
 
 -- Smoke on the defender's own armed objective before it goes in with an enemy in view: objective 6-25 m away, enemy
@@ -272,7 +438,8 @@ local function pickOuterSpot(bot, state, m, team, alive)
         local angle = threatAngle + (math.random() - 0.5) * 2.44
         local radius = 12 + math.random() * 18
         local onMesh = NavMesh:Snap(vector.create(m.position.x + math.cos(angle) * radius, m.position.y + 1, m.position.z + math.sin(angle) * radius))
-        if onMesh and math.abs(onMesh.y - m.position.y) <= 6 then
+        if onMesh and math.abs(onMesh.y - m.position.y) <= 6
+            and not (Water and ((Water.IsDeep and Water.IsDeep(onMesh)) or (Water.Near and Water.Near(onMesh)))) then
             local score = math.random()
             for _, o in ipairs(outerSpots) do
                 if o.untilAt > Clock.now and math.sqrt((o.x - onMesh.x) ^ 2 + (o.z - onMesh.z) ^ 2) < 6 then
@@ -467,7 +634,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
     if toArmOrDefuse and state.sideActive then
         stand = vector.create(target.position.x + math.cos(state.side) * 1.4, target.position.y, target.position.z + math.sin(state.side) * 1.4)
     elseif toArmOrDefuse then
-        stand = target.position
+        stand = defender and target.position or Rush.GetApproachGoal(bot, feet, target)
     elseif useOuter then
         stand = state.outer
     else
@@ -542,9 +709,13 @@ function Rush.Update(bot, transform, deltaTime, alive)
     o.why = string.format("%s the %s at [%.0f, %.0f]", what, name, target.position.x, target.position.z)
     if ds > reach and not ringGiveUp then
         state.hold = 0
-        o.activity = string.format("to %s (%.0f m)", what, ds)
-        -- (A defender going to defuse doesn't sprint the last 40 m: the gun is up for the guards.)
-        local sprint = ds > ((defender and toArmOrDefuse) and 40 or 15)
+        if toArmOrDefuse and not defender and state.flankActive and state.flankPoint then
+            o.activity = string.format("flanking (%d/%d) to %s (%.0f m)", state.flankIndex or 1, #(state.flankWaypoints or { 1 }), what, d)
+        else
+            o.activity = string.format("to %s (%.0f m)", what, ds)
+        end
+        -- Sprint frantically all the way to the MCOM without dropping to a walk.
+        local sprint = ds > 2.5
         -- Where the navmesh can't get it there (wrong floor, or stuck on the way), a recorded route can
         -- (Movement/Routes.lua). Navmesh first; the route only fills the gap.
         local routesOn = routesForLevel()
@@ -664,8 +835,8 @@ function Rush.IsAggressiveAttacker(bot)
     return rush ~= nil and rush.aggressive == true
 end
 
--- While fighting, an attacker keeps walking to its MCOM, aiming and firing (Rush.PushTo); stops within ARM_COMMIT_RANGE.
--- True when it set a move this tick.
+-- While fighting, an attacker keeps walking to its MCOM along its flank route, aiming and firing (Rush.PushTo);
+-- stops within ARM_COMMIT_RANGE. True when it set a move this tick.
 function Rush.AttackerPush(bot, transform, deltaTime)
     local feet = transform.trans
     local target = Rush.AttackTarget(bot, feet)
@@ -673,7 +844,8 @@ function Rush.AttackerPush(bot, transform, deltaTime)
         Rush.StopPushing(bot)
         return false
     end
-    if not Rush.PushTo(bot, transform, target.position, deltaTime) then
+    local approachGoal = Rush.GetApproachGoal(bot, feet, target)
+    if not Rush.PushTo(bot, transform, approachGoal, deltaTime) then
         return false
     end
     local state = bot.objective.rush

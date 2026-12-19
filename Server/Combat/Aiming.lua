@@ -5,7 +5,7 @@ local Perception = require('Perception')
 
 local Aiming = {}
 
-Aiming.TURN_RATE = 4.0       -- radians per second the view may turn (closed loop on the body forward)
+Aiming.TURN_RATE = 6.2       -- radians per second the view may turn (closed loop on the body forward)
 Aiming.PITCH_SIGN = 1.0      -- +1 = positive pitch looks up (desired pitch = atan2(dy, horizontal))
 Aiming.ADS_RANGE = 4.0       -- past this a bot aims down sights; inside it, point-blank, it hip-fires
 Aiming.AIM_ERROR_SIGMA = 0.015 -- radians of per-scan aim error

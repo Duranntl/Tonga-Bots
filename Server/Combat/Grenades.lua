@@ -13,7 +13,7 @@ local Grenades = {}
 
 local GRENADE_SLOT = 6
 local LAUNCHER_SLOT = 5      -- the medic's smoke rifle-grenade launcher (U_Launcher_AntiPersonnel_Rifle_Smoke)
-local THROW_WINDOW = 0.8
+local THROW_WINDOW = 1.15
 local LAUNCHER_WINDOW = 2.95 -- take it out (retries up to 1.65 s), deploy + sights, fire up to 2.15 s, gun back 0.65 s after fire
 local GRAVITY = 9.81
 
@@ -158,10 +158,10 @@ local function throwPitch(info, distance, height)
     return 0.785
 end
 
-local TEAM_CLEAR = 7.0
-local IMPACT_SELF_CLEAR = 8.0 -- (an impact grenade: no teammate this near the thrower)
-local SELF_CLEAR = 5.0        -- (any other: no teammate this near the thrower - a throw that bounces back lands there)
-local THROW_CLEAR = 6.0       -- metres of the throw's line that must be clear
+local TEAM_CLEAR = 5.5
+local IMPACT_SELF_CLEAR = 6.5 -- (an impact grenade: no teammate ahead within this distance)
+local SELF_CLEAR = 4.0        -- (any other: no teammate ahead in the throw cone)
+local THROW_CLEAR = 5.0       -- metres of the throw's line that must be clear
 
 -- Launch pitch for a 55 m/s round under real gravity, the low solution (0.6 rad out of reach).
 local function rocketPitch(distance, height)
@@ -207,12 +207,24 @@ local function tryAttack(bot, soldier, point, reason, alive)
         return false
     end
     local selfClear = impact and IMPACT_SELF_CLEAR or SELF_CLEAR
+    local tx, tz = point.x - feet.x, point.z - feet.z
+    local tLen = math.max(math.sqrt(tx * tx + tz * tz), 1e-3)
+    local ux, uz = tx / tLen, tz / tLen
     local function holds(entry)
         local p = entry.position
         if (p.x - point.x) ^ 2 + (p.z - point.z) ^ 2 < TEAM_CLEAR * TEAM_CLEAR then
             return true
         end
-        return (p.x - feet.x) ^ 2 + (p.z - feet.z) ^ 2 < selfClear * selfClear
+        local dx, dz = p.x - feet.x, p.z - feet.z
+        local dSq = dx * dx + dz * dz
+        if dSq < selfClear * selfClear then
+            local d = math.sqrt(dSq)
+            -- Only block if the nearby teammate is in front of the thrower (not behind/beside)
+            if d < 1.5 or (dx * ux + dz * uz) / d > 0.15 then
+                return true
+            end
+        end
+        return false
     end
     for _, entry in ipairs(alive) do
         if entry.team == team and entry.id ~= myId and not entry.inVehicle and holds(entry) then
@@ -231,7 +243,7 @@ local function tryAttack(bot, soldier, point, reason, alive)
     state.launcher, state.smoke = false, false
     state.countBefore = count
     state.checkAt = Clock.now + 2.5
-    state.cooldown = 15 + math.random() * 10
+    state.cooldown = 11 + math.random() * 9
     Stats.Add("grenadeThrowsStarted")
     Stats.Add("grenadeThrows_" .. info.kind)
     Log.Limited("grenade throw", string.format("%s throws %s (%s) - %s, %.0f m away, %d left", bot.name,
@@ -261,7 +273,7 @@ function Grenades.TryAntiTank(bot, soldier, point, reason)
     state.launcher, state.smoke = false, false
     state.countBefore = Weapon.SlotRounds(soldier, GRENADE_SLOT)
     state.checkAt = Clock.now + 2.5
-    state.cooldown = 15 + math.random() * 10
+    state.cooldown = 11 + math.random() * 9
     Stats.Add("grenadeThrowsStarted")
     Stats.Add("grenadeThrows_antitank")
     Log.Limited("grenade throw", string.format("%s throws %s (antitank) - %s, %d left", bot.name,
@@ -336,8 +348,8 @@ function Grenades.Update(bot, soldier, me, deltaTime)
         end
         return true
     end
-    -- Press once facing the point, in the first ~0.35 s of the window.
-    local press = state.timer > THROW_WINDOW - 0.35 and facing > 0.9
+    -- Press once aligned with the target point, leaving 0.25 s at the end for the animation to release.
+    local press = state.timer > 0.25 and facing > 0.88
     action.throwGrenade = press
     state.pressed = state.pressed or press
     return true
@@ -365,7 +377,7 @@ local function startSmoke(bot, soldier, point, source)
     state.countBefore = Weapon.SlotRounds(soldier, launcher and LAUNCHER_SLOT or GRENADE_SLOT)
     state.checkAt = Clock.now + (launcher and 3.2 or 2.5)
     if not launcher then
-        state.cooldown = 15 + math.random() * 10
+        state.cooldown = 11 + math.random() * 9
     end
     Stats.Add(launcher and "smokeLaunches" or "smokeThrows")
 end
@@ -441,12 +453,96 @@ function Grenades.Consider(bot, soldier, combat, me, alive, deltaTime)
     return false
 end
 
--- During the last 2 s of the last-seen watch: a grenade at the watched spot 10-32 m away, 0.9 chances a second.
+-- During the last-seen watch: a randomized grenade at the watched spot 8-34 m away to flush out enemies in cover.
 function Grenades.Flush(bot, soldier, combat, me, alive, deltaTime)
     local p = combat.lastSeen
     local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
-    return d > 10 and d < 32 and combat.lastSeenTimer < 2.0 and math.random() < 0.9 * deltaTime
+    return d > 8.5 and d < 34.0 and combat.lastSeenTimer > 0.25 and combat.lastSeenTimer < 2.6
+        and math.random() < 1.25 * deltaTime
         and tryAttack(bot, soldier, p, "enemy in cover, at its last known position", alive)
+end
+
+-- Randomized offensive grenade during active combat/assaults (aleatorio y no siempre):
+-- Each engagement rolls once whether this bot decides to use a grenade, then throws when a clean opening appears.
+function Grenades.TryAttackEnemy(bot, soldier, combat, me, target, aim, alive, deltaTime)
+    local state = bot.grenades
+    if state.timer > 0 or state.cooldown > 0 or (bot.revive and bot.revive.started) then
+        return false
+    end
+    if combat.reactionTimer > 0 or combat.burstShotsLeft > 0 or (bot.action and bot.action.reload) then
+        return false
+    end
+    local d = aim.distance
+    if d < 9.5 or d > 34.0 then
+        return false
+    end
+    local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
+    if health < 0.35 then
+        return false
+    end
+    -- Roll once per target engagement so throws feel organic and unpredictable (never every time).
+    if combat.grenadeEngageId ~= target.id then
+        combat.grenadeEngageId = target.id
+        local temp = combat.temperament or "skirmisher"
+        local baseProb = temp == "rusher" and 0.42 or temp == "skirmisher" and 0.34 or 0.24
+        if combat.aimHead or Perception.IsProne(target.pose) or target.pose == 1 then
+            baseProb += 0.22 -- enemy behind cover / crouched / prone: much higher incentive to lob a grenade
+        end
+        -- Count enemies clustered within 6 m of the target
+        local cluster = 0
+        local tp = target.position
+        for _, other in ipairs(alive) do
+            if other.team ~= me.team and other.id ~= target.id and not other.inVehicle then
+                local dx, dz = other.position.x - tp.x, other.position.z - tp.z
+                if dx * dx + dz * dz < 36.0 then
+                    cluster += 1
+                end
+            end
+        end
+        if cluster >= 1 then
+            baseProb = math.min(0.75, baseProb + 0.18 * cluster)
+        end
+        combat.grenadeWillThrow = math.random() < baseProb
+        combat.grenadeDelay = 0.35 + math.random() * 1.4
+    end
+    if not combat.grenadeWillThrow then
+        return false
+    end
+    combat.grenadeDelay = (combat.grenadeDelay or 0) - deltaTime
+    if combat.grenadeDelay > 0 then
+        return false
+    end
+    local tp = target.position
+    local leadT = math.clamp(d / 24.0, 0.25, 0.85)
+    local point = vector.create(
+        tp.x + (combat.targetVelX or 0) * leadT + Aiming.Normal(1.1),
+        tp.y,
+        tp.z + (combat.targetVelZ or 0) * leadT + Aiming.Normal(1.1)
+    )
+    combat.grenadeWillThrow = false -- consume this engagement's roll whether path holds or succeeds
+    return tryAttack(bot, soldier, point, combat.aimHead and "assaulting enemy in cover" or "offensive assault grenade", alive)
+end
+
+-- Randomized grenade lobbed into a contested or enemy-occupied objective while storming in (11-32 m out).
+function Grenades.TryObjectiveAssault(bot, soldier, combat, me, objectivePos, alive, deltaTime)
+    local state = bot.grenades
+    if state.timer > 0 or state.cooldown > 0 or not objectivePos or (bot.revive and bot.revive.started) then
+        return false
+    end
+    local dx, dz = objectivePos.x - me.feet.x, objectivePos.z - me.feet.z
+    local d = math.sqrt(dx * dx + dz * dz)
+    if d < 11.0 or d > 32.0 then
+        return false
+    end
+    if math.random() >= 0.24 * deltaTime then
+        return false
+    end
+    local spotted = Perception.NearestSpotted(me.team, objectivePos, 8.0, 14.0)
+    if not spotted then
+        return false
+    end
+    local point = vector.create(spotted.x + Aiming.Normal(1.3), spotted.y, spotted.z + Aiming.Normal(1.3))
+    return tryAttack(bot, soldier, point, "assaulting contested objective", alive)
 end
 
 return Grenades

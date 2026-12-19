@@ -76,9 +76,12 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
     combat.burstShotIndex += shots
     if combat.burstShotsLeft <= 0 then
         action.fire = false
-        -- Pause between bursts, longer at range so recoil settles; a semi / bolt shooter re-aims a little.
-        combat.burstPause = automatic and 0.25 + math.random() * 0.25 + distance * 0.008
-            or SEMI_PAUSE_MIN + math.random() * SEMI_PAUSE_SPAN
+        -- Individualized pause between bursts so squads never fire/pause in unison; a semi / bolt shooter re-aims a little.
+        local rMult = combat.reactionMult or 1.0
+        local temp = combat.temperament or "skirmisher"
+        local basePause = temp == "suppressor" and 0.07 or temp == "rusher" and 0.10 or 0.09
+        combat.burstPause = automatic and (basePause + math.random() * 0.20 * rMult + distance * 0.003)
+            or SEMI_PAUSE_MIN + math.random() * SEMI_PAUSE_SPAN * rMult
     end
     -- (The aim error in effect for these rounds is the one drawn after the last shot - traced before the new draw.)
     ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, gun, combat.bulletSpeed,
@@ -108,16 +111,18 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     local distance = aim.distance
     local onTarget = Aiming.OnTarget(bot, aim)
 
-    -- A newly seen enemy: react first (0.25-0.6 s, longer far away), then the aim settles over time.
+    -- A newly seen enemy: individualized per-bot reaction delay and cover temperament (no synchronized pauses).
     if combat.engagedId ~= target.id then
         combat.engagedId = target.id
-        -- A new fight at 20-70 m: 6 in 10 get behind cover first (picked up by Cover's next search).
-        combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < 0.6
-        -- Faster up close: 0.20-0.35 s within 8 m, blending into the far timing by 24 m (automatics kill in
-        -- 0.25-0.55 s up close).
+        local temp = combat.temperament or "skirmisher"
+        local rMult = combat.reactionMult or 1.0
+        local coverProb = temp == "suppressor" and 0.78 or temp == "skirmisher" and 0.52 or 0.26
+        combat.engageCover = not bot.cover.active and distance > 18 and distance < 72 and math.random() < coverProb
         local u = math.random()
-        local near = math.clamp((distance - 8) / 16, 0, 1)
-        combat.reactionTimer = (0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near
+        local near = math.clamp((distance - 8) / 18, 0, 1)
+        local rawReact = (0.07 + u * 0.12) * (1 - near) + (0.11 + u * 0.22 + distance * 0.0025) * near
+        combat.reactionTimer = rawReact * rMult
+        combat.settleNeed = (temp == "rusher" and 0.04 or 0.08) + math.random() * 0.11 * rMult
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0
@@ -297,16 +302,17 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- The first burst waits for the aim to hold 0.2 s (0.1 s within 8 m); past 15 m each new burst waits 0.1 s.
     -- A running burst isn't interrupted.
     elseif combat.reactionTimer <= 0 and combat.burstPause <= 0 and sightsReady
-        and (combat.burstShotIndex > 0 or combat.settleTime >= (distance < 8 and 0.1 or 0.2))
-        and (combat.burstShotsLeft > 0 or distance < 15 or combat.settleTime >= 0.1) then
+        and (combat.burstShotIndex > 0 or combat.settleTime >= (distance < 8 and 0.07 or (combat.settleNeed or 0.16)))
+        and (combat.burstShotsLeft > 0 or distance < 15 or combat.settleTime >= 0.08) then
         combat.loggedReload = false
         combat.loggedOutOfRange = false
         if combat.burstShotsLeft <= 0 then
-            -- The first rounds of a burst are the accurate ones: 4-8 up close, 2-4 mid range, 1-2 taps beyond 40 m;
-            -- a semi / bolt gun fires single aimed shots.
+            -- Varied burst lengths by temperament: suppressors fire longer pinning bursts, rushers fire mobile bursts.
             if automatic then
                 local u = math.random()
-                combat.burstShotsLeft = distance < 15 and 4 + math.floor(u * 5) or distance < 40 and 2 + math.floor(u * 3) or 1 + math.floor(u * 2)
+                local temp = combat.temperament or "skirmisher"
+                local bonus = temp == "suppressor" and 2 or 0
+                combat.burstShotsLeft = (distance < 15 and 4 + math.floor(u * 6) or distance < 42 and 2 + math.floor(u * 4) or 1 + math.floor(u * 3)) + bonus
             else
                 combat.burstShotsLeft = 1
             end

@@ -891,7 +891,7 @@ function BotManager.OnEngineUpdate(deltaTime)
     end
     -- The brain thinks at 30 Hz: `stride` ticks make one think (30 Hz -> 1, 60 -> 2), bots spread over them by player id,
     -- keeping their last input in between.
-    local stride = math.max(1, math.floor(Clock.TickRate() / 30 + 0.5))
+    local stride = math.max(1, math.floor(Clock.TickRate() / 60 + 0.5))
     if stride ~= loggedStride then
         loggedStride = stride
         Log.Info(string.format("server tick rate %.0f Hz (Game:GetTickrate) - the brain thinks every %d tick(s)", Clock.TickRate(), stride))

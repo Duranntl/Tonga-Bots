@@ -9,7 +9,7 @@
 --   6. Multi-band smart climb / vault assist (0.55 m low step, 1.10 m sandbag/fence, 1.55-2.05 m BFV high mantle)
 --      running before chest detour, with facing alignment, 0.20 s vault hold, per-spot failure cooldown, and calm-only
 --      low-obstacle shortcut gating.
---   7. Context-aware anti-clumping spacing (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) & zero-prebake
+--   7. Context-aware anti-clumping spacing (1.35 m doorways, 2.25 m streets, 2.05 m live fire lines) & zero-prebake
 --      online multi-probe flanking with ephemeral runtime danger/chokepoint avoidance.
 
 local Clock = require('../Clock')
@@ -250,15 +250,14 @@ function LocalNav.WireAvoidSteer(feet, dx, dz)
         if w and w.untilAt > now and math.abs(w.y - fy) <= 2.0 then
             local rx, rz = w.x - fx, w.z - fz
             local d2 = rx * rx + rz * rz
-            if d2 > 0.01 and d2 < 6.76 then -- 2.6 m radius
+            if d2 > 0.01 and d2 < 11.56 then -- 3.4 m radius
                 local d = math.sqrt(d2)
                 local ahead = (rx * dx + rz * dz) / d
-                if ahead > 0.15 or d < 1.6 then
-                    local weight = (2.6 - d) / 2.6
-                    -- Lateral side away from wire center + slight outward push
+                if ahead > 0.10 or d < 2.0 then
+                    local weight = (3.4 - d) / 3.4
                     local side = (dx * rz - dz * rx) >= 0 and -1.0 or 1.0
-                    pushX = pushX + (-dz * side * 0.85 - (rx / d) * 0.45) * weight
-                    pushZ = pushZ + (dx * side * 0.85 - (rz / d) * 0.45) * weight
+                    pushX = pushX + (-dz * side * 0.95 - (rx / d) * 0.50) * weight
+                    pushZ = pushZ + (dx * side * 0.95 - (rz / d) * 0.50) * weight
                     hit = true
                 end
             end
@@ -1218,10 +1217,10 @@ function LocalNav.ContextDetour(state, feet, dx, dz, probeLen, probeFn, nearDoor
         end
     end
     -- Shoulder-clearance margin: when one adjacent slot is a solid wall and the other side is open, step >= 6.5 deg away.
-    if leftBlocked and vR > 0.0 and delta < 0.22 then
-        delta = 0.22
-    elseif rightBlocked and vL > 0.0 and delta > -0.22 then
-        delta = -0.22
+    if leftBlocked and vR > 0.0 and delta < 0.36 then
+        delta = 0.36
+    elseif rightBlocked and vL > 0.0 and delta > -0.36 then
+        delta = -0.36
     end
 
     local yaw = CTX_ANGLES[bestIdx] + delta * CTX_STEP
@@ -1703,8 +1702,8 @@ end
 
 -- Context-aware personal spacing radius for Bot:ApplySeparation:
 --   * Doorways: tight 1.35 m so teams flow through frames without jamming.
---   * Live gunfights: wide 3.2 m so teammates fan out into a firing line instead of blocking shots.
---   * Open streets / flags: 2.5 m tactical anti-clumping spread.
+--   * Live gunfights: balanced 2.05 m so teammates form a firing line without pushing each other out of narrow trenches.
+--   * Open streets / flags: 2.25 m tactical anti-clumping spread.
 function LocalNav.SeparationRadius(bot, feet)
     if bot and bot.steer and bot.steer.onStairs then
         return 1.15
@@ -1714,9 +1713,9 @@ function LocalNav.SeparationRadius(bot, feet)
     end
     local combat = bot and bot.combat
     if combat and combat.targetVisible then
-        return 3.20
+        return 2.85
     end
-    return 2.05
+    return 3.10
 end
 
 -- Module-level edge/wall/water safety check for sustained hold-strafes (zero per-tick closures/tables):
@@ -1726,7 +1725,7 @@ local function isHoldStrafeUnsafe(feet, wx, wz, len)
         return false
     end
     -- One call: the chest ray to the side, then ground support at mid-stride and full-stride (roofs, bridges, quays,
-    -- ship decks) during a 0.65-1.10 s lateral strafe.
+    -- ship decks) during a 0.85-1.45 s lateral strafe.
     local fx, fy, fz = feet.x, feet.y, feet.z
     local midX, midZ = fx + wx * 0.85, fz + wz * 0.85
     local endX, endZ = fx + wx * len, fz + wz * len
@@ -1745,8 +1744,8 @@ local function isHoldStrafeUnsafe(feet, wx, wz, len)
     return false
 end
 
--- Natural alert footwork while holding/capturing/defending a flag or support spot: sustained 0.65-1.10 s wall-,
--- drop-off-, and water-safe lateral shifts alternating with brief 0.35-0.70 s pauses.
+-- Natural alert footwork while holding/capturing/defending a flag or support spot: sustained 0.85-1.45 s wall-,
+-- drop-off-, and water-safe lateral shifts alternating with brief 0.25-0.45 s pauses.
 function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
     local move = bot and bot.move
     if not move or move.prone or not transform then
@@ -1770,11 +1769,11 @@ function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
         state.holdStrafeActive = not state.holdStrafeActive
         if state.holdStrafeActive then
             state.holdStrafeDir = -state.holdStrafeDir
-            state.holdStrafeTimer = 0.65 + math.random() * 0.45
+            state.holdStrafeTimer = 0.85 + math.random() * 0.60
             state.holdStrafeCheckTimer = 0.0
             dirChanged = true
         else
-            state.holdStrafeTimer = 0.35 + math.random() * 0.35
+            state.holdStrafeTimer = 0.25 + math.random() * 0.20
         end
     end
     if not state.holdStrafeActive then
@@ -1808,7 +1807,7 @@ function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
     if state.holdStrafeBlocked then
         return
     end
-    move.strafe = dir * 0.55
+    move.strafe = dir * 0.68
 end
 
 return LocalNav

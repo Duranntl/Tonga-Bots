@@ -205,7 +205,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             entry.at = Clock.now
             combat.noticeId = soldier.id
             combat.noticeProgress = entry.progress
-            local need = 0.1 + best.distance * 0.008
+            local need = 0.06 + best.distance * 0.005
             if Perception.IsProne(soldier.pose) then
                 need *= 2
             end
@@ -262,7 +262,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             combat.lostTargetId = target.id
             combat.lostTargetAt = Clock.now
             combat.lastSeen = target.position
-            combat.lastSeenTimer = 2.5 + math.random() * 1.5
+            combat.lastSeenTimer = 1.4 + math.random() * 0.8
             Stats.Add("targetsLost")
         end
         target = bestAny
@@ -279,7 +279,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         -- (Nor for a bot sent to revive: with constant gunfire it would never get there.)
         if heard and combat.lastSeenTimer <= 0.5 and not holding and not bot.revive then
             combat.lastSeen = heard.position
-            combat.lastSeenTimer = 2.0 + math.random()
+            combat.lastSeenTimer = 1.1 + math.random() * 0.6
             Stats.Add("heardShots")
             Log.Limited("heard", string.format("%s heard gunfire %.1f m away (out of sight) - turning toward it", bot.name, heardDistance))
         end
