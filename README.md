@@ -1,3 +1,7 @@
+> **Tonga-Bots Reworked (Duranntl)** - this branch (`reworked`) is my own version for my TONGA server, built on the
+> official [MarneBF/Tonga-Bots](https://github.com/MarneBF/Tonga-Bots) `main`. Every change I made is listed in
+> [REWORKED.md](REWORKED.md). For the official version, use `main`.
+
 # Tonga-Bots
 
 Bots for Battlefield V servers running TONGA. They join like real players and fill up the teams, so you can play a
