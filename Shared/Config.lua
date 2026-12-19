@@ -55,7 +55,7 @@ local Config = {
     ---------------------------------------------------------------------------------------------------------------
 
     -- Milliseconds of work per second the bots may use. Above it they look around and plan less often.
-    BotWorkBudgetMs = 300,
+    BotWorkBudgetMs = 950,
 
     -- true: bots with nothing going on think half as often. Saves time; they react a little later.
     CalmBotsHalfRate = false,
@@ -92,6 +92,10 @@ local Config = {
 
     -- Have a bot build a fortification every 30 s and log the result.
     BuildTest = false,
+
+    -- What bots build: "limited" (only supply / repair stations, bridges and gun emplacements: machine-gun nests,
+    -- anti-aircraft and anti-tank guns) or "all" (also sandbags, foxholes and the other fortifications).
+    BotBuilds = "limited",
 
     -- Have an enemy bot fire at a supply / repair station every 60 s and log the result.
     StationRaidTest = false,
