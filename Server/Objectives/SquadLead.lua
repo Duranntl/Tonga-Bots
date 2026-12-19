@@ -47,11 +47,6 @@ local function activeOrder(teamId, squadId)
         orders[orderKey] = nil
         return nil, nil
     end
-    -- Captured and nobody threatening it: the order is done (third value true: just dropped).
-    if Points.Secured(live, teamId) and not Points.Threatened(live, teamId) then
-        orders[orderKey] = nil
-        return nil, nil, true
-    end
     return live, issuer
 end
 
@@ -130,8 +125,7 @@ function SquadLead.HasActiveOrder(bot)
     local leader = leaderOf(bot)
     if leader and o.squadLeadFlag then
         local live = Points.Get(o.squadLeadFlag)
-        if live and Points.IsCapturable(live) and not Points.IsBase(live)
-            and (not Points.Secured(live, me.teamId) or Points.Threatened(live, me.teamId)) then
+        if live and Points.IsCapturable(live) and not Points.IsBase(live) then
             return true
         end
     end
@@ -151,14 +145,7 @@ end
 function SquadLead.Think(bot)
     local o = bot.objective
     -- The leader's order first (validates issuer and persists while the leader is dead or in a vehicle).
-    local ordered, issuer, dropped = activeOrder(bot.player.teamId, bot.player.squadId)
-    if dropped then
-        -- (Taken and safe: the order is done - pick again now.)
-        clearSquadLeadFlag(o)
-        if o.flag then
-            o.flag.timer = 0
-        end
-    end
+    local ordered, issuer = activeOrder(bot.player.teamId, bot.player.squadId)
     if ordered then
         o.directorKey = ordered.key
         local held = Points.Secured(ordered, bot.player.teamId)
@@ -185,8 +172,7 @@ function SquadLead.Think(bot)
     local at = leader.soldier.worldTransform.trans
     local best, bestDistance = nil, LEADER_FLAG_RANGE
     for _, p in ipairs(Points.List()) do
-        if Points.IsCapturable(p) and not Points.IsBase(p)
-            and (not Points.Secured(p, bot.player.teamId) or Points.Threatened(p, bot.player.teamId)) then
+        if Points.IsCapturable(p) and not Points.IsBase(p) then
             local d = flat(p.position, at)
             if d < bestDistance then
                 best, bestDistance = p, d
@@ -209,11 +195,24 @@ function SquadLead.Think(bot)
         end
         return nil
     end
-    -- No active order and leader is away from any uncaptured flag: advance autonomously toward sector objectives
-    -- instead of freezing in an open-field escort around the leader.
     clearSquadLeadFlag(o)
-    o.escort = nil
-    return nil
+    -- Vehicle drivers (tanks/LVTs/cars) skip the 10-25 m pedestrian escort leash when no flag is ordered, so they
+    -- keep pushing frontline objectives instead of parking idly behind the human squad leader.
+    if bot.drive and bot.drive.phase == "driving" then
+        o.escort = nil
+        return nil
+    end
+    -- Its own spot round the leader, picked again once the leader has moved off it.
+    local e = o.escort
+    if not e or flat(e.around, at) > ESCORT_LEASH then
+        local angle = (bot.player.id * 2.39996) % (2 * math.pi)
+        local radius = ESCORT_RADIUS[1] + (bot.player.id * 0.618 % 1) * (ESCORT_RADIUS[2] - ESCORT_RADIUS[1])
+        local spot = vector.create(at.x + math.cos(angle) * radius, at.y, at.z + math.sin(angle) * radius)
+        e = { around = at, spot = NavMesh:Snap(spot) or spot, leader = leader.name }
+        o.escort = e
+        Stats.Add("squadLeadEscortSpots")
+    end
+    return e.spot
 end
 
 -- Walk to the escort spot round the leader and watch there. False when there's no escort.
