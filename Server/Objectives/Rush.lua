@@ -44,6 +44,8 @@ local AGGRESSIVE_ATTACKER_RATIO = 0.85
 local RUSH_FLANK_MIN_DIST = 30.0
 local RUSH_FLANK_PROB = 0.76
 local RUSH_DEEP_WRAP_PROB = 0.30
+local RUSH_FLANK_SNAP_MAX = 6.0  -- m a lane point may move when snapped (further: a wall or another floor)
+local RUSH_FLANK_FINAL = 18.0    -- m from the MCOM: straight in, the route is done
 
 -- One soldier at the button: key -> { playerId, distance, at } (see the claim rule below).
 local claims = {}
@@ -74,33 +76,27 @@ local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
 
-local function isValidRushFlankPoint(pt, feet, team)
-    if not pt or BadGoals.Near(pt) then
-        return false
-    end
-    if Water and ((Water.IsDeep and Water.IsDeep(pt)) or (Water.Near and Water.Near(pt))) then
-        return false
-    end
-    if math.abs(pt.y - feet.y) > 14.0 then
-        return false
-    end
-    if Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(pt, team) then
-        return false
-    end
-    return true
+local function isPlayableFlankPoint(pt, feet, team)
+    return pt ~= nil and not BadGoals.Near(pt) and not Water.IsDeep(pt) and not Water.Near(pt)
+        and math.abs(pt.y - feet.y) <= 14.0 and not Game:IsOutsideCombatArea(pt, team)
 end
 
--- Generates a 1-stage or 2-stage flanking approach to an MCOM so attackers split across left, right, and rear/side
--- lanes instead of running down the central killzone in single file.
+-- A 1- or 2-stage flank route to an MCOM: LocalNav.PickOnlineFlank first, else lanes probed on the navmesh (left / right,
+-- several depths), checked the same way: the snap stays close to the probe and its height, between the bot and the MCOM,
+-- with a real sideways offset. A wide wrap adds a point abreast of the MCOM on the same side. Returns waypoints, lateral,
+-- side, or nil.
 local function buildRushFlank(bot, feet, targetPos, team)
     local dist = flat(feet, targetPos)
     if dist < RUSH_FLANK_MIN_DIST or not NavMesh:IsAvailable() then
         return nil, 0, 1
     end
+    -- Under a roof (a tunnel, bunker or building): lateral points land behind walls, let the path lead out first.
+    if RaycastManager:Raycast(feet + vector.create(0, 1.8, 0), feet + vector.create(0, 10.0, 0), OBSTACLE_FLAGS, PROBE_REACH) then
+        return nil, 0, 1
+    end
     local dx = (targetPos.x - feet.x) / dist
     local dz = (targetPos.z - feet.z) / dist
     local rx, rz = -dz, dx
-
     local preferredSide = ((bot.player and bot.player.id or 0) % 2 == 0) and -1 or 1
     if math.random() < 0.35 then
         preferredSide = -preferredSide
@@ -108,23 +104,16 @@ local function buildRushFlank(bot, feet, targetPos, team)
     local deepWrap = dist > 52.0 and math.random() < RUSH_DEEP_WRAP_PROB
     local wp1, latOut, chosenSide = nil, 0.0, preferredSide
 
-    if LocalNav.PickOnlineFlank then
-        local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, targetPos, team, math.min(dist, 95.0), true)
-        if onMesh and isValidRushFlankPoint(onMesh, feet, team) then
-            wp1 = onMesh
-            latOut = out or 0.0
-            chosenSide = side or preferredSide
-        end
+    local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, targetPos, team, math.min(dist, 95.0), true)
+    if onMesh and isPlayableFlankPoint(onMesh, feet, team) then
+        wp1, latOut, chosenSide = onMesh, out or 0.0, side or preferredSide
     end
-
     if not wp1 then
         local maxSpread = math.min(62.0, dist * 0.72)
         local minSpread = math.min(18.0, maxSpread * 0.55)
-        local sides = { preferredSide, -preferredSide }
         local fwdFractions = deepWrap and { 0.50, 0.62 } or { 0.56, 0.68, 0.45 }
         local latScales = { 0.85, 0.60, 1.0, 0.40 }
-
-        for _, s in ipairs(sides) do
+        for _, s in ipairs({ preferredSide, -preferredSide }) do
             for _, fwdF in ipairs(fwdFractions) do
                 for _, latF in ipairs(latScales) do
                     local lateral = s * (minSpread + (maxSpread - minSpread) * latF)
@@ -132,11 +121,15 @@ local function buildRushFlank(bot, feet, targetPos, team)
                     local cz = feet.z + dz * (dist * fwdF) + rz * lateral
                     local probeY = feet.y * (1.0 - fwdF) + targetPos.y * fwdF
                     local snapped = NavMesh:Snap(vector.create(cx, probeY + 1.0, cz))
-                    if snapped and isValidRushFlankPoint(snapped, feet, team) and flat(snapped, feet) > 14.0 then
-                        wp1 = snapped
-                        latOut = lateral
-                        chosenSide = s
-                        break
+                    if snapped and isPlayableFlankPoint(snapped, feet, team)
+                        and math.sqrt((snapped.x - cx) ^ 2 + (snapped.z - cz) ^ 2) <= RUSH_FLANK_SNAP_MAX
+                        and math.abs(snapped.y - probeY) <= 4.0 then
+                        local along = (snapped.x - feet.x) * dx + (snapped.z - feet.z) * dz
+                        local lat = math.abs((snapped.x - feet.x) * rx + (snapped.z - feet.z) * rz)
+                        if along > dist * 0.12 and along < dist * 0.88 and lat >= 8.0 then
+                            wp1, latOut, chosenSide = snapped, lateral, s
+                            break
+                        end
                     end
                 end
                 if wp1 then
@@ -147,12 +140,13 @@ local function buildRushFlank(bot, feet, targetPos, team)
                 break
             end
         end
+        if wp1 then
+            Stats.Add("rushFlankLaneFallbacks")
+        end
     end
-
     if not wp1 then
         return nil, 0, 1
     end
-
     local waypoints = { wp1 }
     if deepWrap then
         local absLat = math.max(20.0, math.min(math.abs(latOut) * 1.12, dist * 0.58))
@@ -160,11 +154,12 @@ local function buildRushFlank(bot, feet, targetPos, team)
         local hx = feet.x + dx * (dist * hookFwd) + rx * (chosenSide * absLat)
         local hz = feet.z + dz * (dist * hookFwd) + rz * (chosenSide * absLat)
         local wp2 = NavMesh:Snap(vector.create(hx, targetPos.y + 1.0, hz))
-        if wp2 and isValidRushFlankPoint(wp2, feet, team) and flat(wp2, wp1) > 12.0 and flat(wp2, targetPos) > 10.0 then
+        if wp2 and isPlayableFlankPoint(wp2, feet, team)
+            and math.sqrt((wp2.x - hx) ^ 2 + (wp2.z - hz) ^ 2) <= RUSH_FLANK_SNAP_MAX and math.abs(wp2.y - targetPos.y) <= 4.0
+            and flat(wp2, wp1) > 12.0 and flat(wp2, targetPos) > 10.0 then
             table.insert(waypoints, wp2)
         end
     end
-
     return waypoints, latOut, chosenSide
 end
 
@@ -196,68 +191,51 @@ function Rush.NewState()
     }
 end
 
--- Returns the bot's active flank waypoint while approaching an MCOM to arm, or target.position once close.
+-- Where an attacker walks on its way to arm `target`: the current point of its flank route, or the MCOM itself (no
+-- route, within RUSH_FLANK_FINAL m, or the route dropped). A point is done once the bot is there or nearer the MCOM
+-- than the point, so it's never walked back to; a route marked bad or stuck on (3 stucks in a row) is dropped.
 function Rush.GetApproachGoal(bot, feet, target)
-    if not target then
-        return nil
-    end
-    local o = bot and bot.objective
-    local state = o and o.rush
-    if not state then
-        return target.position
+    local state = bot and bot.objective and bot.objective.rush
+    if not target or not state then
+        return target and target.position or nil
     end
     local team = bot.player.teamId
     local distToTarget = flat(target.position, feet)
-
     if state.flankFor ~= target.key then
         state.flankFor = target.key
-        state.flankActive = false
-        state.flankDone = false
-        state.flankPoint = nil
-        state.flankWaypoints = nil
-        state.flankIndex = 1
+        state.flankActive, state.flankPoint, state.flankWaypoints, state.flankIndex = false, nil, nil, 1
         if distToTarget > RUSH_FLANK_MIN_DIST and math.random() < RUSH_FLANK_PROB then
             local waypoints, out, side = buildRushFlank(bot, feet, target.position, team)
-            if waypoints and #waypoints > 0 then
-                state.flankWaypoints = waypoints
-                state.flankIndex = 1
-                state.flankPoint = waypoints[1]
-                state.flankActive = true
-                state.flankDone = true
-                Stats.Add("rushFlankRoutes")
-                Log.Limited("rush flank", string.format("%s flanking MCOM (%d-stage): %.0f m to the %s from %.0f m out",
+            if waypoints then
+                state.flankWaypoints, state.flankIndex = waypoints, 1
+                state.flankPoint, state.flankActive = waypoints[1], true
+                Stats.Add(#waypoints > 1 and "rushFlankDeepWraps" or "rushFlankRoutes")
+                Log.Limited("rush flank", string.format("%s flanking the MCOM (%d-stage): %.0f m to the %s, from %.0f m out",
                     bot.name, #waypoints, math.abs(out), side < 0 and "left" or "right", distToTarget))
             end
         end
     end
-
-    if state.flankActive and state.flankPoint then
-        local toFlank = flat(state.flankPoint, feet)
-        local flankToTarget = flat(state.flankPoint, target.position)
-        local isFinalStage = not state.flankWaypoints or state.flankIndex >= #state.flankWaypoints
-        local passedSingleStage = isFinalStage and (#(state.flankWaypoints or {}) == 1) and (distToTarget < flankToTarget * 0.90)
-        local badOrStuck = BadGoals.Near(state.flankPoint) or (bot.steer and (bot.steer.stuckStreak or 0) >= 3)
-
-        if badOrStuck then
-            state.flankActive = false
+    if not (state.flankActive and state.flankPoint) then
+        return target.position
+    end
+    if BadGoals.Near(state.flankPoint) or (bot.steer and (bot.steer.stuckStreak or 0) >= 3) then
+        state.flankActive, state.flankPoint, state.flankWaypoints, state.flankIndex = false, nil, nil, 1
+        Stats.Add("rushFlankDropped")
+        return target.position
+    end
+    while state.flankPoint and (flat(state.flankPoint, feet) < 9.0 or distToTarget < flat(state.flankPoint, target.position)) do
+        if state.flankWaypoints and state.flankIndex < #state.flankWaypoints then
+            state.flankIndex += 1
+            state.flankPoint = state.flankWaypoints[state.flankIndex]
+        else
             state.flankPoint = nil
-            state.flankWaypoints = nil
-            state.flankIndex = 1
-        elseif toFlank < 9.0 or passedSingleStage or distToTarget < 18.0 then
-            if state.flankWaypoints and state.flankIndex < #state.flankWaypoints and distToTarget >= 18.0 then
-                state.flankIndex += 1
-                state.flankPoint = state.flankWaypoints[state.flankIndex]
-            else
-                state.flankActive = false
-                state.flankPoint = nil
-            end
-        end
-        if state.flankActive and state.flankPoint then
-            return state.flankPoint
         end
     end
-
-    return target.position
+    if not state.flankPoint or distToTarget < RUSH_FLANK_FINAL then
+        state.flankActive, state.flankPoint, state.flankWaypoints, state.flankIndex = false, nil, nil, 1
+        return target.position
+    end
+    return state.flankPoint
 end
 
 local function find(key)
@@ -634,7 +612,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
     if toArmOrDefuse and state.sideActive then
         stand = vector.create(target.position.x + math.cos(state.side) * 1.4, target.position.y, target.position.z + math.sin(state.side) * 1.4)
     elseif toArmOrDefuse then
-        stand = defender and target.position or Rush.GetApproachGoal(bot, feet, target)
+        stand = target.position
     elseif useOuter then
         stand = state.outer
     else
@@ -709,8 +687,11 @@ function Rush.Update(bot, transform, deltaTime, alive)
     o.why = string.format("%s the %s at [%.0f, %.0f]", what, name, target.position.x, target.position.z)
     if ds > reach and not ringGiveUp then
         state.hold = 0
-        if toArmOrDefuse and not defender and state.flankActive and state.flankPoint then
-            o.activity = string.format("flanking (%d/%d) to %s (%.0f m)", state.flankIndex or 1, #(state.flankWaypoints or { 1 }), what, d)
+        -- An attacker on its way to arm: along its flank route (only the path's goal; reach and arming still use the MCOM).
+        local navGoal = (toArmOrDefuse and not defender) and Rush.GetApproachGoal(bot, feet, target) or stand
+        if navGoal ~= stand then
+            o.activity = string.format("flanking (%d/%d) to %s (%.0f m)", state.flankIndex or 1,
+                state.flankWaypoints and #state.flankWaypoints or 1, what, ds)
         else
             o.activity = string.format("to %s (%.0f m)", what, ds)
         end
@@ -727,7 +708,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
             following, joinPoint = Routes.Follow(bot, transform, stand, deltaTime, sprint)
         end
         if not following then
-            Navigator.NavigateTo(bot, transform, joinPoint or stand, deltaTime, sprint)
+            Navigator.NavigateTo(bot, transform, joinPoint or navGoal, deltaTime, sprint)
         end
         return true
     end

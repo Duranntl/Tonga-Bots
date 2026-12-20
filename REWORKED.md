@@ -6,7 +6,7 @@ My own branch of [Tonga-Bots](https://github.com/MarneBF/Tonga-Bots) for my TONG
 - **Commits:** one per topic, each named `Reworked (Duranntl): ...`
 - **See every change in code:** compare `fc79675...reworked` on GitHub, or run `git diff fc79675 reworked`.
 
-Files changed: 21. Files untouched: everything else (vehicles, planes, anti-tank, revive, Breakthrough and Rush logic other than what is listed below).
+Files changed: 21 (plus this page). Files untouched: everything else (vehicles, planes, anti-tank, revive, Breakthrough and Rush logic other than what is listed below).
 
 ---
 
@@ -61,7 +61,12 @@ Commit: `Reworked (Duranntl): combat temperaments, sprint-and-burst pushes, fast
 - Teammates beside or behind the thrower don't block the throw; only those in front do.
 
 **Rush** (`Rush.lua`):
-- Attackers approach an MCOM along 1- or 2-stage flank lanes (left, right, rear) instead of in single file.
+- Attackers approach an MCOM along 1- or 2-stage flank lanes (left, right, rear) instead of in single file. The lanes were improved later, see section 5.
+- An attacker keeps walking to its MCOM while fighting enemies further than 22 m, instead of 40 m.
+- 85% of attackers are "aggressive" (no new cover while pushing), instead of 50%.
+- Attackers sprint all the way to the MCOM, and may sprint while pushing in a fight.
+- Steps toward water are checked with `Water.StepIntoWater`, so wadeable crossings are allowed but sheer drops into deep water aren't.
+- Defenders' guard spots avoid deep water and the shore.
 
 ## 2. Conquest flank routes and patrols (same as my PR #66)
 
@@ -97,6 +102,20 @@ Commit: `Reworked (Duranntl): reliable pouch throws, generated names, kit cache 
 |---|---|---|
 | `BotWorkBudgetMs` | 300 | 950 |
 | `BotBuilds` | (not present) | `"limited"` |
+
+## 5. Rush flank lanes, improved (same as my Rush PR)
+
+Commit: `Reworked (Duranntl): Rush flank lanes with the PR's safety checks (path goal only)`
+
+- **Path only:** the flank point is now only where the bot walks. Before, it replaced the MCOM's spot. The spot, reach, arming and smoke all use the MCOM itself again, so a bot can no longer think it has arrived at a flank point.
+- **Checked lane points:**
+  - a fallback lane point must snap within 6 m of the probe and 4 m of its height, so it isn't behind a wall or on another floor;
+  - it must lie between the bot and the MCOM, with a real sideways offset;
+  - the wide wrap point is checked the same way.
+- **No flank from under a roof** (a tunnel or bunker).
+- **Never walked back:** a route point is done once the bot is nearer the MCOM than the point.
+- **Straight in at 18 m** from the MCOM. A route on the bad-goal list, or stuck on 3 times in a row, is dropped.
+- **Unchanged:** my other Rush settings (push range 22 m, 85% aggressive, sprinting all the way).
 
 ---
 
